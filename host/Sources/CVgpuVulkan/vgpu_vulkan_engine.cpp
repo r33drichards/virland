@@ -999,10 +999,13 @@ struct VgpuVkEngine {
                 if (host_res_id != 0) {
                     ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
                     if (has_ext_metal_memory) {
-                        /* Add STORAGE_BIT so KosmicKrisp matches our MTLHeap placement alias
-                         * usage (MTLTextureUsageShaderWrite disables AGX lossless compression
-                         * so both sides share identical uncompressed twiddled tile layout). */
-                        ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+                        /* Add STORAGE_BIT when format supports it so KosmicKrisp disables AGX
+                         * lossless compression and matches our MTLHeap placement alias. */
+                        VkFormatProperties fp{};
+                        inst_fn.getPhysicalDeviceFormatProperties(phys_dev, ici.format, &fp);
+                        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
+                            ici.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+                        }
                         extMemImg.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
                         extMemImg.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
                         ici.pNext = &extMemImg;
@@ -1135,10 +1138,15 @@ struct VgpuVkEngine {
                 r.read_pod(ci.components);
                 r.read_pod(ci.subresourceRange);
                 if (auto* hd = get_dev(dev_id)) {
-                    ci.image = hd->images[img_id].image;
-                    VkImageView iv = VK_NULL_HANDLE;
-                    res = hd->fn.createImageView(hd->device, &ci, nullptr, &iv);
-                    if (res == VK_SUCCESS) hd->image_views[view_id] = iv;
+                    auto img_it = hd->images.find(img_id);
+                    if (img_it != hd->images.end() && img_it->second.image != VK_NULL_HANDLE) {
+                        ci.image = img_it->second.image;
+                        VkImageView iv = VK_NULL_HANDLE;
+                        res = hd->fn.createImageView(hd->device, &ci, nullptr, &iv);
+                        if (res == VK_SUCCESS) hd->image_views[view_id] = iv;
+                        else std::fprintf(stderr, "[vk] vkCreateImageView failed: %d (img=%llu fmt=%d)\n",
+                                          res, (unsigned long long)img_id, (int)ci.format);
+                    }
                 }
                 break;
             }
@@ -1434,40 +1442,65 @@ struct VgpuVkEngine {
                 uint32_t wcnt = r.read_u32();
                 auto* hd = get_dev(dev_id);
                 if (!hd) { res = VK_ERROR_DEVICE_LOST; break; }
-                std::vector<VkWriteDescriptorSet> writes(wcnt);
+                std::vector<VkWriteDescriptorSet> valid_writes;
+                valid_writes.reserve(wcnt);
                 std::vector<std::vector<VkDescriptorImageInfo>> img_infos(wcnt);
                 std::vector<std::vector<VkDescriptorBufferInfo>> buf_infos(wcnt);
                 for (uint32_t i = 0; i < wcnt; ++i) {
-                    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    writes[i].dstSet = hd->desc_sets[r.read_u64()];
-                    writes[i].dstBinding = r.read_u32();
-                    writes[i].dstArrayElement = r.read_u32();
-                    writes[i].descriptorCount = r.read_u32();
-                    writes[i].descriptorType = static_cast<VkDescriptorType>(r.read_u32());
+                    uint64_t ds_id = r.read_u64();
+                    VkWriteDescriptorSet wr{};
+                    wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    auto ds_it = hd->desc_sets.find(ds_id);
+                    wr.dstSet = (ds_it != hd->desc_sets.end()) ? ds_it->second : VK_NULL_HANDLE;
+                    wr.dstBinding = r.read_u32();
+                    wr.dstArrayElement = r.read_u32();
+                    wr.descriptorCount = r.read_u32();
+                    wr.descriptorType = static_cast<VkDescriptorType>(r.read_u32());
                     uint32_t kind = r.read_u32(); /* 1=image, 2=buffer */
+                    bool valid = (wr.dstSet != VK_NULL_HANDLE) && (wr.descriptorCount > 0);
                     if (kind == 1) {
                         uint32_t n = r.read_u32();
                         img_infos[i].resize(n);
                         for (uint32_t j = 0; j < n; ++j) {
                             uint64_t sid = r.read_u64(), ivid = r.read_u64();
-                            img_infos[i][j].sampler = sid ? hd->samplers[sid] : VK_NULL_HANDLE;
-                            img_infos[i][j].imageView = ivid ? hd->image_views[ivid] : VK_NULL_HANDLE;
+                            auto sit = sid ? hd->samplers.find(sid) : hd->samplers.end();
+                            auto vit = ivid ? hd->image_views.find(ivid) : hd->image_views.end();
+                            img_infos[i][j].sampler = (sit != hd->samplers.end()) ? sit->second : VK_NULL_HANDLE;
+                            img_infos[i][j].imageView = (vit != hd->image_views.end()) ? vit->second : VK_NULL_HANDLE;
                             img_infos[i][j].imageLayout = static_cast<VkImageLayout>(r.read_u32());
+                            if (wr.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
+                                img_infos[i][j].imageView == VK_NULL_HANDLE) {
+                                valid = false;
+                            }
                         }
-                        writes[i].pImageInfo = img_infos[i].data();
+                        wr.pImageInfo = img_infos[i].data();
+                        if (n < wr.descriptorCount) valid = false;
                     } else if (kind == 2) {
                         uint32_t n = r.read_u32();
                         buf_infos[i].resize(n);
                         for (uint32_t j = 0; j < n; ++j) {
-                            buf_infos[i][j].buffer = hd->buffers[r.read_u64()];
+                            uint64_t bid = r.read_u64();
+                            auto bit = hd->buffers.find(bid);
+                            buf_infos[i][j].buffer = (bit != hd->buffers.end()) ? bit->second : VK_NULL_HANDLE;
                             buf_infos[i][j].offset = r.read_u64();
                             buf_infos[i][j].range = r.read_u64();
+                            if (buf_infos[i][j].buffer == VK_NULL_HANDLE) valid = false;
                         }
-                        writes[i].pBufferInfo = buf_infos[i].data();
+                        wr.pBufferInfo = buf_infos[i].data();
+                        if (n < wr.descriptorCount) valid = false;
+                    } else {
+                        valid = false;
+                    }
+                    if (valid) {
+                        valid_writes.push_back(wr);
+                    } else if (verbose) {
+                        std::fprintf(stderr, "[vk] skipped incomplete descriptor write (ds=%llu type=%d kind=%u)\n",
+                                     (unsigned long long)ds_id, (int)wr.descriptorType, kind);
                     }
                 }
-                if (!writes.empty()) {
-                    hd->fn.updateDescriptorSets(hd->device, wcnt, writes.data(), 0, nullptr);
+                if (!valid_writes.empty()) {
+                    hd->fn.updateDescriptorSets(hd->device, static_cast<uint32_t>(valid_writes.size()),
+                                                valid_writes.data(), 0, nullptr);
                 }
                 break;
             }
