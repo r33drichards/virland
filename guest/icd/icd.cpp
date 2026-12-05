@@ -37,10 +37,10 @@ static uint32_t vk_format_to_drm_fourcc(VkFormat fmt) {
     switch (fmt) {
         case VK_FORMAT_B8G8R8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_SRGB:
-            return VGPU_FORMAT_ARGB8888;
+            return VGPU_FORMAT_XRGB8888;
         case VK_FORMAT_R8G8B8A8_UNORM:
         case VK_FORMAT_R8G8B8A8_SRGB:
-            return VGPU_FORMAT_ABGR8888;
+            return VGPU_FORMAT_XBGR8888;
         default:
             return VGPU_FORMAT_XRGB8888;
     }
