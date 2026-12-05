@@ -131,3 +131,26 @@ Verify:
 - `vgpu-wayland-proxy` resolves the `dma-buf` FD via `DRM_IOCTL_VGPU_GET_INFO` into `OOB_DMABUF_HOST_REF { host_resource_id }` and forwards it to `VgpuHost`.
 - `VgpuHost` renders the animated rotating RGB triangle + gradient grid directly into the `MTLStorageModePrivate` `MTLTexture`, signals `MTLSharedEvent`, waits on that event in the presentation command buffer, and presents it in a native macOS `NSWindow` with **zero pixel bytes crossing the VM boundary**.
 - Live window resizing recreates the host `MTLTexture` resources seamlessly; pressing `Esc` or closing the window exits cleanly.
+
+---
+
+### Phase 3: Host-Accelerated Vulkan via KosmicKrisp (Vulkan 1.4 on Apple Metal)
+
+`VgpuHost` embeds a dynamic Vulkan engine (`CVgpuVulkan`) that loads **KosmicKrisp** (Mesa Vulkan 1.4 on Metal, auto-discovered from UTM or Homebrew) by default with automatic fallback to **MoltenVK**, sharing zero-copy `nvdimm` memory via `VK_EXT_external_memory_host` and zero-copy swapchain textures via `VK_EXT_external_memory_metal` (`MTLHeap.makeTexture(descriptor:offset:0)` -> `CAMetalLayer`).
+
+Build the guest Vulkan ICD (`libvulkan_vgpu.so` + `vgpu_icd.json`):
+```bash
+make guest-icd
+```
+
+Verify with `vulkaninfo` and `vkcube`:
+```bash
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export WAYLAND_DISPLAY=wayland-9
+export VK_ICD_FILENAMES=~/vgpu-wayland/guest/icd/build/vgpu_icd.json
+
+vulkaninfo --summary
+vkcube --wsi wayland
+```
+
+*(Override the host Vulkan backend anytime via `VGPU_VK_ICD=/path/to/icd` or `VgpuHost --vk-icd /path/to/icd`.)*

@@ -115,6 +115,18 @@ struct OobEntry {
     std::vector<uint8_t> payload;
 };
 
+struct VkClientState {
+    uint32_t id = 0;
+    int fd = -1;
+    std::mutex send_mu;
+    std::vector<uint8_t> rx_bytes;
+
+    VkClientState(uint32_t cid, int sock_fd) : id(cid), fd(sock_fd) {}
+    ~VkClientState() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+};
+
 struct ClientState {
     uint32_t id = 0;
     int fd = -1;
@@ -225,6 +237,9 @@ public:
                 case VGPU_MSG_CLIENT_DISCONNECT:
                     disconnect_client(hdr.client_id, false);
                     break;
+                case VGPU_MSG_VK_REPLY:
+                    handle_host_vk_reply(hdr.client_id, payload);
+                    break;
                 default:
                     std::cerr << "[proxy] unknown host msg type=" << hdr.type << "\n";
                     break;
@@ -272,6 +287,98 @@ public:
             out.push_back(kv.second);
         }
         return out;
+    }
+
+    std::shared_ptr<VkClientState> add_vk_client(int fd) {
+        uint32_t cid = next_vk_client_id_.fetch_add(1);
+        auto vc = std::make_shared<VkClientState>(cid, fd);
+        {
+            std::lock_guard<std::mutex> lk(vk_clients_mu_);
+            vk_clients_[cid] = vc;
+        }
+        std::cerr << "[proxy] vk client #" << cid << " connected\n";
+        transport_.send_frame(VGPU_MSG_VK_CONNECT, cid, nullptr, 0);
+        return vc;
+    }
+
+    void disconnect_vk_client(uint32_t cid) {
+        std::shared_ptr<VkClientState> removed;
+        {
+            std::lock_guard<std::mutex> lk(vk_clients_mu_);
+            auto it = vk_clients_.find(cid);
+            if (it != vk_clients_.end()) {
+                removed = it->second;
+                vk_clients_.erase(it);
+            }
+        }
+        if (removed) {
+            std::cerr << "[proxy] vk client #" << cid << " disconnected\n";
+            transport_.send_frame(VGPU_MSG_VK_DISCONNECT, cid, nullptr, 0);
+        }
+    }
+
+    std::vector<std::shared_ptr<VkClientState>> snapshot_vk_clients() {
+        std::lock_guard<std::mutex> lk(vk_clients_mu_);
+        std::vector<std::shared_ptr<VkClientState>> out;
+        out.reserve(vk_clients_.size());
+        for (auto& kv : vk_clients_) out.push_back(kv.second);
+        return out;
+    }
+
+    bool handle_vk_client_readable(const std::shared_ptr<VkClientState>& vc) {
+        uint8_t buf[65536];
+        ssize_t n = ::read(vc->fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return true;
+            return false;
+        }
+        if (n == 0) return false;
+
+        vc->rx_bytes.insert(vc->rx_bytes.end(), buf, buf + n);
+        size_t off = 0;
+        while (vc->rx_bytes.size() - off >= 4) {
+            uint32_t plen = read_u32(vc->rx_bytes.data() + off);
+            if (plen > VGPU_CTRL_MAX_PAYLOAD) return false;
+            if (vc->rx_bytes.size() - off < 4 + plen) break;
+            if (!transport_.send_frame(VGPU_MSG_VK_CALL, vc->id,
+                                       vc->rx_bytes.data() + off + 4, plen)) {
+                return false;
+            }
+            off += 4 + plen;
+        }
+        if (off > 0) {
+            vc->rx_bytes.erase(vc->rx_bytes.begin(),
+                               vc->rx_bytes.begin() + static_cast<std::ptrdiff_t>(off));
+        }
+        return true;
+    }
+
+    void handle_host_vk_reply(uint32_t client_id, const std::vector<uint8_t>& payload) {
+        std::shared_ptr<VkClientState> vc;
+        {
+            std::lock_guard<std::mutex> lk(vk_clients_mu_);
+            auto it = vk_clients_.find(client_id);
+            if (it == vk_clients_.end()) return;
+            vc = it->second;
+        }
+        std::lock_guard<std::mutex> slk(vc->send_mu);
+        uint32_t plen = static_cast<uint32_t>(payload.size());
+        auto write_full = [&](const uint8_t* d, size_t len) -> bool {
+            size_t sent = 0;
+            while (sent < len) {
+                ssize_t w = ::send(vc->fd, d + sent, len - sent, MSG_NOSIGNAL);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (w == 0) return false;
+                sent += static_cast<size_t>(w);
+            }
+            return true;
+        };
+        if (write_full(reinterpret_cast<const uint8_t*>(&plen), 4) && plen > 0) {
+            write_full(payload.data(), plen);
+        }
     }
 
     bool handle_client_readable(const std::shared_ptr<ClientState>& client) {
@@ -861,6 +968,10 @@ private:
     std::atomic<uint32_t> next_client_id_{1};
     std::mutex clients_mu_;
     std::unordered_map<uint32_t, std::shared_ptr<ClientState>> clients_;
+
+    std::atomic<uint32_t> next_vk_client_id_{1};
+    std::mutex vk_clients_mu_;
+    std::unordered_map<uint32_t, std::shared_ptr<VkClientState>> vk_clients_;
 };
 
 int create_wayland_listener(const std::string& socket_name, std::string& out_path) {
@@ -984,8 +1095,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::string vk_listen_path;
+    int vk_listen_fd = create_wayland_listener(VGPU_VK_SOCK_NAME, vk_listen_path);
+    if (vk_listen_fd >= 0) {
+        ::chmod(vk_listen_path.c_str(), 0666);
+    }
+
     std::cerr << "[proxy] listening on " << listen_path
               << " (use WAYLAND_DISPLAY=" << socket_name << ")\n";
+    if (vk_listen_fd >= 0) {
+        std::cerr << "[proxy] Vulkan RPC socket listening on " << vk_listen_path << "\n";
+    }
 
     WaylandProxy proxy(drm, transport);
 
@@ -994,11 +1114,16 @@ int main(int argc, char** argv) {
 
     while (g_running.load()) {
         auto clients = proxy.snapshot_clients();
+        auto vk_clients = proxy.snapshot_vk_clients();
         std::vector<pollfd> pfds;
-        pfds.reserve(1 + clients.size());
+        pfds.reserve(2 + clients.size() + vk_clients.size());
         pfds.push_back(pollfd{listen_fd, POLLIN, 0});
+        pfds.push_back(pollfd{vk_listen_fd, POLLIN, 0});
         for (const auto& c : clients) {
             pfds.push_back(pollfd{c->fd, POLLIN, 0});
+        }
+        for (const auto& vc : vk_clients) {
+            pfds.push_back(pollfd{vc->fd, POLLIN, 0});
         }
 
         int ret = ::poll(pfds.data(), pfds.size(), 100);
@@ -1014,12 +1139,28 @@ int main(int argc, char** argv) {
                 proxy.add_client(cfd);
             }
         }
+        if (vk_listen_fd >= 0 && (pfds[1].revents & POLLIN)) {
+            int vfd = ::accept4(vk_listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (vfd >= 0) {
+                proxy.add_vk_client(vfd);
+            }
+        }
 
+        size_t base = 2;
         for (size_t i = 0; i < clients.size(); ++i) {
-            short ev = pfds[i + 1].revents;
+            short ev = pfds[base + i].revents;
             if (ev & (POLLIN | POLLHUP | POLLERR)) {
                 if (!proxy.handle_client_readable(clients[i])) {
                     proxy.disconnect_client(clients[i]->id, true);
+                }
+            }
+        }
+        size_t vk_base = base + clients.size();
+        for (size_t i = 0; i < vk_clients.size(); ++i) {
+            short ev = pfds[vk_base + i].revents;
+            if (ev & (POLLIN | POLLHUP | POLLERR)) {
+                if (!proxy.handle_vk_client_readable(vk_clients[i])) {
+                    proxy.disconnect_vk_client(vk_clients[i]->id);
                 }
             }
         }
@@ -1029,6 +1170,10 @@ int main(int argc, char** argv) {
     transport.close_transport();
     ::close(listen_fd);
     ::unlink(listen_path.c_str());
+    if (vk_listen_fd >= 0) {
+        ::close(vk_listen_fd);
+        ::unlink(vk_listen_path.c_str());
+    }
 
     if (reader_thread.joinable()) reader_thread.join();
     if (doorbell_thread.joinable()) doorbell_thread.join();

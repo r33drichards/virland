@@ -15,15 +15,37 @@ let package = Package(
             path: "Sources/CVgpuProtocol",
             publicHeadersPath: "include"
         ),
+        .target(
+            name: "CVgpuVulkan",
+            path: "Sources/CVgpuVulkan",
+            publicHeadersPath: "include",
+            cxxSettings: [
+                .unsafeFlags([
+                    "-std=c++20",
+                    "-I/opt/homebrew/opt/vulkan-headers/include",
+                    "-I/usr/local/include",
+                    "-Wno-unused-parameter"
+                ])
+            ]
+        ),
         .executableTarget(
             name: "VgpuHost",
-            dependencies: ["CVgpuProtocol"],
+            dependencies: ["CVgpuProtocol", "CVgpuVulkan"],
             path: "Sources/VgpuHost",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("Metal"),
-                .linkedFramework("QuartzCore")
+                .linkedFramework("QuartzCore"),
+                .unsafeFlags([
+                    "-Xlinker", "-rpath",
+                    "-Xlinker", "/Applications/UTM.app/Contents/Frameworks",
+                    "-Xlinker", "-rpath",
+                    "-Xlinker", "/opt/homebrew/opt/molten-vk/lib",
+                    "-Xlinker", "-rpath",
+                    "-Xlinker", "/opt/homebrew/lib"
+                ])
             ]
         )
-    ]
+    ],
+    cxxLanguageStandard: .cxx20
 )

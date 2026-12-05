@@ -1,0 +1,7 @@
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "@VGPU_ICD_LIB_PATH@",
+        "api_version": "1.2.0"
+    }
+}

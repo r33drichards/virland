@@ -201,17 +201,22 @@ VGPU_STATIC_ASSERT(sizeof(struct vgpu_cmd) == VGPU_SHM_CMD_SLOT_SIZE,
  * ============================================================================ */
 
 #define VGPU_CTRL_MAGIC         0x56474D53U /* "VGMS" */
-#define VGPU_CTRL_MAX_PAYLOAD   0x01000000U /* 16 MiB */
+#define VGPU_CTRL_MAX_PAYLOAD   0x04000000U /* 64 MiB (accommodates SPIR-V/pipeline batches) */
 #define VGPU_VIRTIO_PORT_NAME   "org.vgpu.ctrl.0"
 #define VGPU_VIRTIO_DEV_PATH    "/dev/virtio-ports/org.vgpu.ctrl.0"
+#define VGPU_VK_SOCK_NAME       "vgpu-vk.sock"
 
 enum vgpu_msg_type {
-    VGPU_MSG_HELLO              = 1, /* Handshake & version check */
-    VGPU_MSG_GPU_DOORBELL       = 2, /* Guest -> Host: drain GPU cmd ring */
-    VGPU_MSG_GPU_FENCE_COMPLETE = 3, /* Host -> Guest: fence completed */
-    VGPU_MSG_WAYLAND_WIRE       = 4, /* Bidirectional: Wayland wire + OOBs */
-    VGPU_MSG_CLIENT_CONNECT     = 5, /* Guest -> Host: new Wayland client */
-    VGPU_MSG_CLIENT_DISCONNECT  = 6, /* Bidirectional: Wayland client closed */
+    VGPU_MSG_HELLO              = 1,  /* Handshake & version check */
+    VGPU_MSG_GPU_DOORBELL       = 2,  /* Guest -> Host: drain GPU cmd ring */
+    VGPU_MSG_GPU_FENCE_COMPLETE = 3,  /* Host -> Guest: fence completed */
+    VGPU_MSG_WAYLAND_WIRE       = 4,  /* Bidirectional: Wayland wire + OOBs */
+    VGPU_MSG_CLIENT_CONNECT     = 5,  /* Guest -> Host: new Wayland client */
+    VGPU_MSG_CLIENT_DISCONNECT  = 6,  /* Bidirectional: Wayland client closed */
+    VGPU_MSG_VK_CONNECT         = 7,  /* Guest -> Host: new Vulkan ICD client */
+    VGPU_MSG_VK_DISCONNECT      = 8,  /* Guest -> Host: Vulkan ICD client closed */
+    VGPU_MSG_VK_CALL            = 9,  /* Guest -> Host: Vulkan RPC request */
+    VGPU_MSG_VK_REPLY           = 10, /* Host -> Guest: Vulkan RPC reply */
 };
 
 struct vgpu_ctrl_header {

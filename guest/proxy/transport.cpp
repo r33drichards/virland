@@ -7,6 +7,7 @@
 #include <iostream>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -123,13 +124,20 @@ bool ControlTransport::write_all(const uint8_t* data, size_t len) {
 bool ControlTransport::read_all(uint8_t* data, size_t len) {
     size_t got = 0;
     while (got < len) {
+        pollfd pfd{fd_, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) return false;
+            return false;
+        }
+        if (pr == 0) {
+            if (fd_ < 0) return false;
+            continue;
+        }
         ssize_t n = ::read(fd_, data + got, len - got);
         if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                usleep(100);
-                continue;
-            }
+            if (errno == EINTR) return false;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) return false;

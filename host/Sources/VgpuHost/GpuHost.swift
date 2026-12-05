@@ -10,13 +10,16 @@ final class GpuResource {
     let height: Int
     let format: UInt32
     var latestFence: UInt64 = 0
+    var customEvent: MTLSharedEvent?
+    var backingHeap: MTLHeap?
 
-    init(id: UInt64, texture: MTLTexture, width: Int, height: Int, format: UInt32) {
+    init(id: UInt64, texture: MTLTexture, width: Int, height: Int, format: UInt32, backingHeap: MTLHeap? = nil) {
         self.id = id
         self.texture = texture
         self.width = width
         self.height = height
         self.format = format
+        self.backingHeap = backingHeap
     }
 }
 
@@ -213,11 +216,33 @@ final class GpuHost {
         return fmt == 1 || fmt == VGPU_FORMAT_XRGB8888 || fmt == VGPU_FORMAT_XBGR8888
     }
 
-    func lookupResource(_ id: UInt64) -> (texture: MTLTexture, fence: UInt64, format: UInt32)? {
+    func registerExternalTexture(id: UInt64, texture: MTLTexture, width: Int, height: Int, format: UInt32, backingHeap: MTLHeap? = nil) {
+        let res = GpuResource(id: id, texture: texture, width: width, height: height, format: format, backingHeap: backingHeap)
+        resourceLock.lock()
+        resources[id] = res
+        resourceLock.unlock()
+    }
+
+    func unregisterExternalTexture(id: UInt64) {
+        resourceLock.lock()
+        resources.removeValue(forKey: id)
+        resourceLock.unlock()
+    }
+
+    func updateExternalFence(id: UInt64, event: MTLSharedEvent?, fence: UInt64) {
+        resourceLock.lock()
+        if let res = resources[id] {
+            res.customEvent = event
+            res.latestFence = fence
+        }
+        resourceLock.unlock()
+    }
+
+    func lookupResource(_ id: UInt64) -> (texture: MTLTexture, fence: UInt64, format: UInt32, customEvent: MTLSharedEvent?)? {
         resourceLock.lock()
         defer { resourceLock.unlock() }
         guard let res = resources[id] else { return nil }
-        return (res.texture, res.latestFence, res.format)
+        return (res.texture, res.latestFence, res.format, res.customEvent)
     }
 
     /// Synchronously drains all pending GPU commands in the ivshmem ring and
@@ -482,7 +507,7 @@ final class GpuHost {
         }
 
         if res.fence > 0 {
-            cb.encodeWaitForEvent(sharedEvent, value: res.fence)
+            cb.encodeWaitForEvent(res.customEvent ?? sharedEvent, value: res.fence)
         }
 
         encodePresentQuad(commandBuffer: cb,
