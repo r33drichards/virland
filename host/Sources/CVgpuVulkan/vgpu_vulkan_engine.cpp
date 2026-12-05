@@ -399,6 +399,7 @@ struct VgpuVkEngine {
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         dci.ppEnabledExtensionNames = exts.data();
+        dci.pEnabledFeatures = &phys_feats;
 
         VkResult r = inst_fn.createDevice(phys_dev, &dci, nullptr, &hd.device);
         if (r != VK_SUCCESS) {
@@ -887,7 +888,17 @@ struct VgpuVkEngine {
                 VkMemoryAllocateInfo mai{};
                 mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
                 mai.allocationSize = alloc_size;
-                mai.memoryTypeIndex = mem_type;
+                /* Map guest virtual memTypes (0=DEVICE_LOCAL, 1=HOST_VISIBLE) onto host ICD memTypes */
+                uint32_t host_dev_type = 0;
+                for (uint32_t i = 0; i < phys_mem_props.memoryTypeCount; ++i) {
+                    if (phys_mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                        host_dev_type = i;
+                        break;
+                    }
+                }
+                mai.memoryTypeIndex = is_shm
+                    ? (hd->host_ptr_mem_type_bits ? static_cast<uint32_t>(__builtin_ctz(hd->host_ptr_mem_type_bits)) : host_dev_type)
+                    : host_dev_type;
 
                 VkImportMemoryHostPointerInfoEXT imp{};
                 if (is_shm && has_ext_host_memory && shm_base &&
@@ -898,10 +909,6 @@ struct VgpuVkEngine {
                     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
                     imp.pHostPointer = ptr;
                     mai.pNext = &imp;
-                    if (hd->host_ptr_mem_type_bits != 0 &&
-                        (hd->host_ptr_mem_type_bits & (1u << mem_type)) == 0) {
-                        mai.memoryTypeIndex = static_cast<uint32_t>(__builtin_ctz(hd->host_ptr_mem_type_bits));
-                    }
                 }
 
                 VkDeviceMemory mem = VK_NULL_HANDLE;

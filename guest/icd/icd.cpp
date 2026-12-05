@@ -33,16 +33,16 @@ namespace {
 std::atomic<uint64_t> g_next_id{1};
 inline uint64_t alloc_id() { return g_next_id.fetch_add(1); }
 
-static uint32_t vk_format_to_drm_fourcc(VkFormat fmt) {
+static uint32_t vk_format_to_drm_fourcc(VkFormat fmt, bool opaque) {
     switch (fmt) {
         case VK_FORMAT_B8G8R8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_SRGB:
-            return VGPU_FORMAT_XRGB8888;
+            return opaque ? VGPU_FORMAT_XRGB8888 : VGPU_FORMAT_ARGB8888;
         case VK_FORMAT_R8G8B8A8_UNORM:
         case VK_FORMAT_R8G8B8A8_SRGB:
-            return VGPU_FORMAT_XBGR8888;
+            return opaque ? VGPU_FORMAT_XBGR8888 : VGPU_FORMAT_ABGR8888;
         default:
-            return VGPU_FORMAT_XRGB8888;
+            return opaque ? VGPU_FORMAT_XRGB8888 : VGPU_FORMAT_ARGB8888;
     }
 }
 
@@ -286,6 +286,21 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateInstance(
     pd.queue_families = r.read_array<VkQueueFamilyProperties>();
     pd.host_ptr_mem_type_bits = r.read_u32();
     pd.has_ext_host_memory = r.read_u32() != 0;
+
+    /* Expose 2 clean virtual memory types on guest:
+     *   type 0: DEVICE_LOCAL (native Host MTLHeap -> supports OPTIMAL textures & buffers)
+     *   type 1: HOST_VISIBLE | HOST_COHERENT (zero-copy nvdimm -> VK_EXT_external_memory_host)
+     * This prevents OPTIMAL images from binding to buffer-only HOST_POINTER allocations
+     * on KosmicKrisp (which otherwise exposes a single unified type 0x0f). */
+    VkDeviceSize host_heap_sz = pd.mem_props.memoryHeapCount > 0
+        ? pd.mem_props.memoryHeaps[0].size
+        : (4ULL * 1024ULL * 1024ULL * 1024ULL);
+    pd.mem_props.memoryHeapCount = 2;
+    pd.mem_props.memoryHeaps[0] = { host_heap_sz, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    pd.mem_props.memoryHeaps[1] = { VGPU_SHM_POOL_DEFAULT_SIZE, 0 };
+    pd.mem_props.memoryTypeCount = 2;
+    pd.mem_props.memoryTypes[0] = { VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0 };
+    pd.mem_props.memoryTypes[1] = { VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1 };
 
     /* Clamp reported API version to 1.2 so apps match our ICD entry points cleanly */
     if (pd.props.apiVersion > VK_API_VERSION_1_2) {
@@ -660,6 +675,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateBuffer(
     }
     ByteReader r(reply.data(), reply.size());
     r.read_pod(buf->mem_req);
+    buf->mem_req.memoryTypeBits = 0x3u; /* Both DEVICE_LOCAL (0) and HOST_VISIBLE nvdimm (1) */
     *pBuffer = to_handle<VkBuffer>(buf);
     return VK_SUCCESS;
 }
@@ -736,6 +752,8 @@ static VkResult create_image_internal(
     }
     ByteReader r(reply.data(), reply.size());
     r.read_pod(img->mem_req);
+    /* OPTIMAL images require native Host MTLHeap (type 0); LINEAR images also allow zero-copy nvdimm (type 1) */
+    img->mem_req.memoryTypeBits = (pInfo->tiling == VK_IMAGE_TILING_LINEAR) ? 0x3u : 0x1u;
     *out_img = img;
     return VK_SUCCESS;
 }
@@ -1920,7 +1938,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateSwapchainKHR(
     sc->present_mode = pInfo->presentMode;
 
     uint32_t count = std::max(pInfo->minImageCount, 2u);
-    uint32_t drm_fourcc = vk_format_to_drm_fourcc(sc->format);
+    bool opaque = (pInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+    uint32_t drm_fourcc = vk_format_to_drm_fourcc(sc->format, opaque);
     sc->slots.resize(count);
 
     for (uint32_t i = 0; i < count; ++i) {
