@@ -7,14 +7,18 @@ import Metal
 ///
 /// Guest GL clients render with Mesa virgl into virtio-gpu resources; the proxy
 /// forwards each wl_buffer's resource id. On commit we ask QEMU to copy that
-/// resource into an IOSurface it owns (one per resource, reused), then sample
-/// the IOSurface as a Metal texture. Requests are synchronous: QEMU replies
-/// after the copy has finished on the GPU (~0.6 ms at 1280x800).
+/// resource into an IOSurface it owns (one per resource, reused) and sample the
+/// IOSurface as a Metal texture.
+///
+/// Nothing here blocks the main thread on QEMU: requests are written and the
+/// call returns; QEMU replies, in request order, once its copy has completed on
+/// the GPU, and the reply is handled on the main queue.
 final class VirglExport {
     // Wire protocol (all little-endian, native layout).
     private static let magic: UInt32 = 0x5845_4756 // "VGEX"
     private static let opExport: UInt32 = 1
     private static let opRelease: UInt32 = 2
+    private static let replySize = MemoryLayout<Reply>.size
 
     private struct Request {
         var magic: UInt32
@@ -41,15 +45,32 @@ final class VirglExport {
         let texture: MTLTexture
     }
 
+    /// A request waiting for its reply (replies come back in this order).
+    private struct Pending {
+        let op: UInt32
+        let resId: UInt32
+        let sentAt: UInt64
+        let completion: ((MTLTexture?) -> Void)?
+    }
+
     let socketPath: String
     var verbose = false
+    /// VGPU_VIRGL_PROBE=1: log pixel (0,0) of every exported frame (tests).
+    /// Read through Metal, like a present: IOSurfaceLock would wait for the
+    /// GPU and hide a reply that came before the copy finished.
+    private let probe = ProcessInfo.processInfo.environment["VGPU_VIRGL_PROBE"] != nil
+    private lazy var probeQueue = device.makeCommandQueue()
     private let device: MTLDevice
     private var fd: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var rxBuffer = [UInt8]()
+    private var pending: [Pending] = []
     private var entries: [UInt32: Entry] = [:]
     private var lastConnectAttempt = Date.distantPast
     private var exports: UInt64 = 0
     private var totalRoundTripUs: UInt64 = 0
     private var totalCopyUs: UInt64 = 0
+    private var maxInFlight = 0
 
     init(socketPath: String, device: MTLDevice) {
         self.socketPath = socketPath
@@ -57,29 +78,54 @@ final class VirglExport {
     }
 
     deinit {
-        if fd >= 0 { close(fd) }
+        disconnect()
     }
 
-    /// Copies virgl resource `resId` into its IOSurface and returns a texture
-    /// over it (BGRA, top row first). nil if QEMU is unreachable or the
+    /// Asks QEMU to copy virgl resource `resId` into its IOSurface. Calls
+    /// `completion` on the main queue with a texture over it (BGRA, top row
+    /// first, complete on the GPU), or nil if QEMU is unreachable or the
     /// resource is unknown.
-    func export(resId: UInt32) -> MTLTexture? {
-        let t0 = DispatchTime.now().uptimeNanoseconds
-        guard let rep = transact(op: Self.opExport, resId: resId) else { return nil }
-        guard rep.status == 0 else {
-            fputs("[virgl] export res \(resId) failed: \(String(cString: strerror(Int32(rep.status))))\n", stderr)
-            return nil
+    func export(resId: UInt32, completion: @escaping (MTLTexture?) -> Void) {
+        guard send(op: Self.opExport, resId: resId, completion: completion) else {
+            completion(nil)
+            return
         }
-        let rtUs = (DispatchTime.now().uptimeNanoseconds - t0) / 1000
+    }
+
+    /// The guest destroyed the wl_buffer: QEMU may drop its IOSurface.
+    func release(resId: UInt32) {
+        guard entries.removeValue(forKey: resId) != nil else { return }
+        _ = send(op: Self.opRelease, resId: resId, completion: nil)
+    }
+
+    // MARK: - Replies
+
+    private func handle(_ rep: Reply, for p: Pending) {
+        guard p.op == Self.opExport else { return }
+        guard rep.status == 0 else {
+            fputs("[virgl] export res \(p.resId) failed: \(String(cString: strerror(Int32(rep.status))))\n", stderr)
+            p.completion?(nil)
+            return
+        }
+        let rtUs = (DispatchTime.now().uptimeNanoseconds - p.sentAt) / 1000
         exports += 1
         totalRoundTripUs += rtUs
         totalCopyUs += UInt64(rep.copyUs)
         if verbose && (exports <= 3 || exports % 300 == 0) {
-            fputs("[virgl] export #\(exports) res \(resId) -> iosurface \(rep.iosurfaceId) \(rep.width)x\(rep.height) " +
-                  "copy \(rep.copyUs)us rt \(rtUs)us (avg copy \(totalCopyUs / exports)us, " +
-                  "avg rt \(totalRoundTripUs / exports)us)\n", stderr)
+            fputs("[virgl] export #\(exports) res \(p.resId) -> iosurface \(rep.iosurfaceId) " +
+                  "\(rep.width)x\(rep.height) gpu \(rep.copyUs)us rt \(rtUs)us " +
+                  "(avg gpu \(totalCopyUs / exports)us, avg rt \(totalRoundTripUs / exports)us, " +
+                  "max in flight \(maxInFlight))\n", stderr)
         }
+        let tex = texture(for: rep)
+        if probe, let tex = tex {
+            logProbe(resId: p.resId, texture: tex)
+        }
+        p.completion?(tex)
+    }
 
+    private func texture(for rep: Reply) -> MTLTexture? {
+        let resId = rep.resId
         if let e = entries[resId], e.iosurfaceId == rep.iosurfaceId, rep.created == 0,
            e.texture.width == Int(rep.width), e.texture.height == Int(rep.height) {
             return e.texture
@@ -105,26 +151,68 @@ final class VirglExport {
         return tex
     }
 
-    /// The guest destroyed the wl_buffer: QEMU may drop its IOSurface.
-    func release(resId: UInt32) {
-        guard entries.removeValue(forKey: resId) != nil else { return }
-        _ = transact(op: Self.opRelease, resId: resId)
+    private func logProbe(resId: UInt32, texture: MTLTexture) {
+        guard let q = probeQueue, let cb = q.makeCommandBuffer(),
+              let buf = device.makeBuffer(length: 256, options: .storageModeShared),
+              let blit = cb.makeBlitCommandEncoder() else { return }
+        // the test client encodes its frame number in pixel (0,0)
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: 1, height: 1, depth: 1),
+                  to: buf, destinationOffset: 0, destinationBytesPerRow: 256,
+                  destinationBytesPerImage: 256)
+        blit.endEncoding()
+        cb.addCompletedHandler { _ in
+            let px = buf.contents().assumingMemoryBound(to: UInt8.self) // BGRA
+            let line = "[virgl-probe] res \(resId) px \(px[2]) \(px[1]) \(px[0])\n"
+            DispatchQueue.main.async { fputs(line, stderr) }
+        }
+        cb.commit()
+    }
+
+    private func onReadable() {
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+        if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
+        guard n > 0 else {
+            fputs("[virgl] export socket closed by QEMU\n", stderr)
+            disconnect()
+            return
+        }
+        rxBuffer.append(contentsOf: buf[0..<n])
+        while rxBuffer.count >= Self.replySize {
+            var rep = Reply()
+            withUnsafeMutableBytes(of: &rep) { dst in
+                rxBuffer.withUnsafeBytes { src in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: src[0..<Self.replySize]))
+                }
+            }
+            rxBuffer.removeFirst(Self.replySize)
+            guard rep.magic == Self.magic, !pending.isEmpty, pending[0].resId == rep.resId else {
+                fputs("[virgl] export protocol error (res \(rep.resId)); reconnecting\n", stderr)
+                disconnect()
+                return
+            }
+            handle(rep, for: pending.removeFirst())
+        }
     }
 
     // MARK: - Socket
 
-    private func transact(op: UInt32, resId: UInt32) -> Reply? {
-        if fd < 0 && !connect() { return nil }
+    private func send(op: UInt32, resId: UInt32, completion: ((MTLTexture?) -> Void)?) -> Bool {
+        if fd < 0 && !connect() { return false }
         var req = Request(magic: Self.magic, op: op, resId: resId, flags: 0)
-        var rep = Reply()
-        let ok = withUnsafeBytes(of: &req) { writeAll($0) } &&
-                 withUnsafeMutableBytes(of: &rep) { readAll($0) }
-        guard ok, rep.magic == Self.magic, rep.resId == resId else {
-            fputs("[virgl] export socket error (\(String(cString: strerror(errno)))); reconnecting later\n", stderr)
+        let ok = withUnsafeBytes(of: &req) { writeAll($0) }
+        guard ok else {
+            fputs("[virgl] export socket write failed (\(String(cString: strerror(errno)))); reconnecting later\n", stderr)
             disconnect()
-            return nil
+            return false
         }
-        return rep
+        pending.append(Pending(op: op, resId: resId,
+                               sentAt: DispatchTime.now().uptimeNanoseconds,
+                               completion: completion))
+        maxInFlight = max(maxInFlight, pending.count)
+        return true
     }
 
     private func connect() -> Bool {
@@ -151,21 +239,31 @@ final class VirglExport {
             close(s)
             return false
         }
-        // A wedged QEMU must not hang the compositor forever.
+        // Requests are 16 bytes: a full socket buffer means QEMU is wedged.
         var tv = timeval(tv_sec: 1, tv_usec: 0)
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var one: Int32 = 1
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK)
         fd = s
+        let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: .main)
+        src.setEventHandler { [weak self] in self?.onReadable() }
+        src.resume()
+        readSource = src
         fputs("[virgl] connected to QEMU export socket \(socketPath)\n", stderr)
         return true
     }
 
     private func disconnect() {
+        readSource?.cancel()
+        readSource = nil
         if fd >= 0 { close(fd) }
         fd = -1
+        rxBuffer.removeAll()
         entries.removeAll() // QEMU releases a client's surfaces when it goes away
+        let failed = pending
+        pending.removeAll()
+        for p in failed { p.completion?(nil) }
     }
 
     private func writeAll(_ buf: UnsafeRawBufferPointer) -> Bool {
@@ -173,17 +271,12 @@ final class VirglExport {
         while off < buf.count {
             let n = write(fd, buf.baseAddress! + off, buf.count - off)
             if n < 0 && errno == EINTR { continue }
-            if n <= 0 { return false }
-            off += n
-        }
-        return true
-    }
-
-    private func readAll(_ buf: UnsafeMutableRawBufferPointer) -> Bool {
-        var off = 0
-        while off < buf.count {
-            let n = read(fd, buf.baseAddress! + off, buf.count - off)
-            if n < 0 && errno == EINTR { continue }
+            if n < 0 && errno == EAGAIN {
+                // non-blocking socket with a full buffer: wait for room (bounded)
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                if poll(&pfd, 1, 1000) <= 0 { return false }
+                continue
+            }
             if n <= 0 { return false }
             off += n
         }

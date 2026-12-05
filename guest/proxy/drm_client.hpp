@@ -64,8 +64,8 @@ private:
 
 // virtio-gpu (virgl) render node: the GL path. Mesa's virgl driver allocates
 // window buffers here when the compositor's dma-buf feedback names this node.
-// The proxy imports each buffer once to learn its virtio-gpu resource id
-// (which the host exports from QEMU), and waits on it before each commit.
+// The proxy imports each buffer once to learn its virtio-gpu resource id,
+// which the host exports from QEMU.
 struct VirglBo {
     uint32_t handle = 0;
     uint32_t res_id = 0;
@@ -88,8 +88,6 @@ public:
     // Imports a dma-buf; nullopt if it is not a virtio-gpu buffer.
     // Does NOT close dmabuf_fd. Release the BO with close_bo().
     std::optional<VirglBo> import(int dmabuf_fd);
-    // Waits until the host has finished all rendering queued on the BO.
-    bool wait(const VirglBo& bo);
     void close_bo(VirglBo& bo);
 
 private:

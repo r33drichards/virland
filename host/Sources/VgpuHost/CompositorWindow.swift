@@ -210,6 +210,9 @@ final class CompositorWindow: NSObject, NSWindowDelegate {
     weak var parentWindow: CompositorWindow?
 
     var stagingTexture: MTLTexture?
+    /// Presents that may wait in -[CAMetalLayer nextDrawable] run here, in
+    /// order, instead of blocking the main thread (see GpuHost.presentTexture).
+    let presentQueue = DispatchQueue(label: "vgpu.present", qos: .userInteractive)
     private(set) var isBorderlessCSD = false
     private(set) var isMaximized = false
     private var savedFrameBeforeMaximize: NSRect?

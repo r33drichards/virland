@@ -134,8 +134,8 @@ struct OobEntry {
     std::vector<uint8_t> payload;
 };
 
-// A virtio-gpu (virgl) buffer imported by the proxy: kept open while the
-// client's params/wl_buffer exist, so the proxy can wait on it at commit.
+// A virtio-gpu (virgl) buffer imported by the proxy: the import is how its
+// resource id is found; it is kept until the client's params/wl_buffer go.
 struct VirglBuffer {
     VirglClient* virgl = nullptr;
     VirglBo bo{};
@@ -954,14 +954,11 @@ private:
                         if (auto bit = c.shm_buffers.find(surf.current_buffer_id);
                             bit != c.shm_buffers.end()) {
                             sync_shm_buffer(obj_id, surf, bit->second);
-                        } else if (auto vit = c.virgl_buffers.find(surf.current_buffer_id);
-                                   vit != c.virgl_buffers.end()) {
-                            // The host copies the resource as soon as it sees
-                            // the commit: let virgl finish rendering it first.
-                            if (!virgl_.wait(vit->second->bo)) {
-                                std::cerr << "[proxy] virgl wait failed on res "
-                                          << vit->second->bo.res_id << "\n";
-                            }
+                        } else if (c.virgl_buffers.count(surf.current_buffer_id) > 0) {
+                            // Nothing to wait for: the client submitted the
+                            // frame before committing, and QEMU drains its
+                            // virtio-gpu queue before copying, so the copy is
+                            // ordered after the rendering on the host GPU.
                         } else if (c.dmabuf_buffers.count(surf.current_buffer_id) > 0) {
                             if (!flush_batch()) return false;
                             flush_gpu_doorbell_if_needed();

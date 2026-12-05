@@ -532,13 +532,32 @@ final class GpuHost {
 
     /// Presents any MTLTexture (e.g. an IOSurface exported by QEMU for a virgl
     /// buffer) onto the layer, pinned 1:1 to the top-left like presentDmabuf.
+    ///
+    /// With `queue`, the work (which can block in nextDrawable until the
+    /// display hands a drawable back) runs on that serial queue and this
+    /// returns at once; except while the layer presents with a transaction
+    /// (live resize), which must happen on the main thread: then the queue is
+    /// drained first, so frames stay in order.
     func presentTexture(layer: CAMetalLayer,
                         texture: MTLTexture,
                         bufferScale: Int,
                         drmFormat: UInt32,
                         waitEvent: MTLEvent? = nil,
                         waitValue: UInt64 = 0,
+                        queue: DispatchQueue? = nil,
                         onCompleted: @escaping () -> Void) {
+        if let queue = queue {
+            if layer.presentsWithTransaction {
+                queue.sync {}
+            } else {
+                queue.async {
+                    self.presentTexture(layer: layer, texture: texture, bufferScale: bufferScale,
+                                        drmFormat: drmFormat, waitEvent: waitEvent,
+                                        waitValue: waitValue, onCompleted: onCompleted)
+                }
+                return
+            }
+        }
         guard let drawable = layer.nextDrawable(),
               let cb = presentCommandQueue.makeCommandBuffer() else {
             onCompleted()

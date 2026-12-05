@@ -8,11 +8,25 @@ rootless by VgpuHost. This needs the patched QEMU in `utm-qemu` (branch
 ```
 GL client ─ Mesa virgl ─▶ virtio-gpu resource (rendered by QEMU/virglrenderer/ANGLE)
     │ wl_buffer (dma-buf)
-proxy: PRIME import on the virtio-gpu node → res_id, VIRTGPU_WAIT at commit
+proxy: PRIME import on the virtio-gpu node → res_id (once per buffer)
     │ OOB dmabuf ref, flags = VGPU_DMABUF_REF_VIRGL
-VgpuHost: on commit, EXPORT res_id ─unix socket─▶ QEMU copies it into an IOSurface
+VgpuHost: on commit, EXPORT res_id ─unix socket─▶ QEMU drains its virtio-gpu
+          queue, copies into an IOSurface, replies when the copy is done
           sample the IOSurface as an MTLTexture ─▶ window's CAMetalLayer
 ```
+
+Nobody waits for the GPU on a thread that serves anything else:
+
+- the **proxy** forwards commits as they come: the client submitted the frame
+  before committing it, and QEMU drains its virtio-gpu control queue before
+  copying, so the copy is ordered after the rendering on the host GPU;
+- **QEMU** fences the copy with an `MTLSharedEvent` and replies from its
+  listener; its main loop spends ~0.1 ms per export;
+- **VgpuHost** writes the request and returns; the reply (in request order)
+  arrives on the main queue, and the present, which can wait in
+  `-[CAMetalLayer nextDrawable]`, runs on the window's own serial queue,
+  except during live resize (`presentsWithTransaction`), where it must stay
+  on the main thread.
 
 ## How a client ends up on virgl
 
@@ -49,26 +63,49 @@ Guest: start the proxy as usual (`scripts/run_guest.sh`). It logs
 example `WAYLAND_DISPLAY=wayland-vgpu es2gears_wayland`, or
 `GSK_RENDERER=gl gtk4-widget-factory`.
 
-## Measured (M3 Pro, Ubuntu 26.04 guest, Mesa 26.0.8)
+QEMU must run ANGLE on Metal, as UTM does (`ANGLE_DEFAULT_PLATFORM=metal`,
+set by `run-vm.sh`); on ANGLE's OpenGL backend the copy falls back to a
+blocking `glFinish`.
+
+## Measured (M3 Pro, Ubuntu 26.04 guest, Mesa 26.0.8, ANGLE on Metal)
 
 | client | buffer | result |
 |---|---|---|
-| weston-simple-egl | 250×250 | correct, upright |
-| es2gears_wayland | 300×300 | 120 FPS (display rate) |
-| gtk4-widget-factory, GSK `gl` | 3080×1790 | correct; export ≈1.0–1.2 ms average, spikes to ≈3.5 ms |
+| guest/tests/virgl_fresh | 512×512, 200 blended quads/frame | every frame fresh (4×600 frames, with and without vsync); 98–118 FPS |
+| es2gears_wayland | 300×300 | 116 FPS |
+| gtk4-widget-factory, GSK `gl` | 3080×1790 | correct; copy submit→done ≈1.1 ms, export round trip ≈1.4 ms |
 | vkcube (guest ICD) | — | unchanged (binds dmabuf v3) |
+
+QEMU main loop: ≈0.08–0.14 ms per export (was ≈0.95 ms in `glFinish`).
+VgpuHost main thread: ≈97% idle under a 120 FPS GL client; with presents on
+the main thread (`VGPU_PRESENT_ON_MAIN=1`) it spent ≈60% of its time
+blocked in `nextDrawable` and export round trips averaged 5.6 ms instead of
+1.9 ms, at the same frame rate.
+
+### Freshness test
+
+`guest/tests/virgl_fresh` renders heavy frames and writes the frame number
+last, into the top-left pixel; `VgpuHost` with `VGPU_VIRGL_PROBE=1` reads
+that pixel back through Metal after each export and logs it, and the
+sequence must read 0, 1, 2, ... Neither negative control (QEMU with
+`VGX_NO_DRAIN=1`, or `VGX_NO_WAIT=1`, which replies before the copy is
+done) produced a stale frame here: the commit already travels through
+QEMU's main loop after the guest's GPU submission, and Metal reads of the
+IOSurface were never seen to overtake ANGLE's write. The drain and the
+completion event stay because they are what the APIs guarantee; together
+they cost ≈1 ms of latency per frame, not main-loop time.
 
 Mesa re-creates its wl_buffers once after the first surface feedback, as
 it does with other compositors, and then reuses them.
 
 ## Limitations
 
-- Every frame is a GPU copy in QEMU (`glFinish` on QEMU's main loop) plus a
-  synchronous socket round trip on VgpuHost's main thread.
-- The proxy blocks in `DRM_IOCTL_VIRTGPU_WAIT` before forwarding a commit, on
-  its single client thread, so a slow GL client delays the others.
+- Every frame is a whole-buffer GPU copy in QEMU (damage is ignored).
+- Frame callbacks fire when VgpuHost's present command buffer completes, not
+  at display time, so a client can render faster than it is shown; the
+  wl_shm and Vulkan paths still present on the main thread.
 - IOSurfaces are global (`IOSurfaceLookup`); any local process can read them.
-- Whole-buffer copies (damage is ignored); one export client per QEMU.
+- One export client per QEMU.
 - With libdecor's GTK plugin and no session bus/portal (e.g. over SSH),
   libdecor clients such as `es2gears_wayland` hang in D-Bus before drawing:
   this is unrelated to virgl (`LIBDECOR_PLUGIN_DIR=<empty dir>` avoids it).

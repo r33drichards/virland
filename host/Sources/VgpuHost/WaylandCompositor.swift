@@ -26,6 +26,8 @@ final class WaylandCompositor: CompositorWindowDelegate {
         VGPU_FORMAT_XBGR8888,
         VGPU_FORMAT_ABGR8888,
     ]
+    /// VGPU_PRESENT_ON_MAIN=1: present virgl frames on the main thread (A/B tests)
+    private static let presentOnMain = ProcessInfo.processInfo.environment["VGPU_PRESENT_ON_MAIN"] != nil
     private static let modLinear: UInt64 = 0
     private static let modInvalid: UInt64 = 0x00FF_FFFF_FFFF_FFFF
 
@@ -1284,17 +1286,27 @@ final class WaylandCompositor: CompositorWindowDelegate {
             )
 
         case .virgl(let resId, _, _, let fmt):
-            guard let tex = virglExport?.export(resId: resId) else {
+            guard let vx = virglExport else {
                 onDone()
                 return
             }
-            gpuHost.presentTexture(
-                layer: win.metalLayer,
-                texture: tex,
-                bufferScale: surf.bufferScale,
-                drmFormat: fmt,
-                onCompleted: onDone
-            )
+            // Presented when QEMU's copy has completed; the main thread does
+            // not wait for it. Replies come back in commit order.
+            let bufferScale = surf.bufferScale
+            vx.export(resId: resId) { [weak self, weak win] tex in
+                guard let self = self, let win = win, let tex = tex else {
+                    onDone()
+                    return
+                }
+                self.gpuHost.presentTexture(
+                    layer: win.metalLayer,
+                    texture: tex,
+                    bufferScale: bufferScale,
+                    drmFormat: fmt,
+                    queue: Self.presentOnMain ? nil : win.presentQueue,
+                    onCompleted: onDone
+                )
+            }
         }
     }
 

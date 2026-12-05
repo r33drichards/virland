@@ -248,16 +248,6 @@ std::optional<VirglBo> VirglClient::import(int dmabuf_fd) {
     return VirglBo{prime.handle, info.res_handle};
 }
 
-bool VirglClient::wait(const VirglBo& bo) {
-    if (fd_ < 0 || bo.handle == 0) return false;
-    drm_virtgpu_3d_wait w{};
-    w.handle = bo.handle;
-    while (::ioctl(fd_, DRM_IOCTL_VIRTGPU_WAIT, &w) < 0) {
-        if (errno != EINTR && errno != EAGAIN) return false;
-    }
-    return true;
-}
-
 void VirglClient::close_bo(VirglBo& bo) {
     bool last = false;
     if (bo.handle != 0) {
