@@ -1194,6 +1194,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
                 width: w,
                 height: h,
                 stride: stride,
+                bufferScale: surf.bufferScale,
                 wlShmFormat: fmt,
                 stagingTexture: &win.stagingTexture,
                 onCompleted: onDone
@@ -1203,6 +1204,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
             gpuHost.presentDmabuf(
                 layer: win.metalLayer,
                 hostResourceId: hostResId,
+                bufferScale: surf.bufferScale,
                 drmFormat: fmt,
                 onCompleted: onDone
             )

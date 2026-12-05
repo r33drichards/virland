@@ -33,12 +33,21 @@ final class MetalSurfaceView: NSView {
     init(frame: NSRect, device: MTLDevice) {
         super.init(frame: frame)
         self.wantsLayer = true
+        self.layerContentsPlacement = .topLeft
         self.layer = metalLayer
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.displaySyncEnabled = true
         metalLayer.isOpaque = false
+        metalLayer.contentsGravity = .topLeft
+        metalLayer.actions = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "contents": NSNull(),
+            "contentsScale": NSNull(),
+            "drawableSize": NSNull(),
+        ]
     }
 
     required init?(coder: NSCoder) {
@@ -75,10 +84,13 @@ final class MetalSurfaceView: NSView {
 
     func updateDrawableSize() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let w = max(1.0, round(bounds.width * scale))
+        let h = max(1.0, round(bounds.height * scale))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         metalLayer.contentsScale = scale
-        let w = max(1.0, bounds.width * scale)
-        let h = max(1.0, bounds.height * scale)
         metalLayer.drawableSize = CGSize(width: w, height: h)
+        CATransaction.commit()
     }
 
     private func waylandPoint(from event: NSEvent) -> (Double, Double) {
@@ -374,6 +386,7 @@ final class CompositorWindow: NSObject, NSWindowDelegate {
         let hasRight  = (edges & 8) != 0
 
         inLiveResize = true
+        metalLayer.presentsWithTransaction = true
         resizeMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
             guard let self = self else { return event }
             let cur = NSEvent.mouseLocation
@@ -405,6 +418,7 @@ final class CompositorWindow: NSObject, NSWindowDelegate {
 
             if event.type == .leftMouseUp {
                 self.inLiveResize = false
+                self.metalLayer.presentsWithTransaction = false
                 if let mon = self.resizeMonitor {
                     NSEvent.removeMonitor(mon)
                     self.resizeMonitor = nil
@@ -476,10 +490,12 @@ final class CompositorWindow: NSObject, NSWindowDelegate {
 
     func windowWillStartLiveResize(_ notification: Notification) {
         inLiveResize = true
+        metalLayer.presentsWithTransaction = true
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
         inLiveResize = false
+        metalLayer.presentsWithTransaction = false
         metalView.updateDrawableSize()
         let sz = metalView.bounds.size
         let geomW = max(1, Int(sz.width) - csdMarginW)

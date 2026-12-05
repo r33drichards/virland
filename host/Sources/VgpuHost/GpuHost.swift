@@ -52,14 +52,20 @@ vertex PresentOut presentVertex(uint vid [[vertex_id]]) {
 struct PresentParams {
     uint forceOpaque;
     uint swapRB;
+    float scaleX;
+    float scaleY;
 };
 
 fragment float4 presentFragment(PresentOut in [[stage_in]],
                                 texture2d<float> tex [[texture(0)]],
                                 constant PresentParams& params [[buffer(0)]]) {
+    float2 uv = float2(in.uv.x * params.scaleX, in.uv.y * params.scaleY);
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+        return params.forceOpaque != 0 ? float4(0.12, 0.12, 0.12, 1.0) : float4(0.0, 0.0, 0.0, 0.0);
+    }
     constexpr sampler s(mag_filter::linear, min_filter::linear,
                         address::clamp_to_edge);
-    float4 c = tex.sample(s, in.uv);
+    float4 c = tex.sample(s, uv);
     if (params.swapRB != 0) {
         c = float4(c.b, c.g, c.r, c.a);
     }
@@ -143,6 +149,8 @@ fragment float4 testTriFragment(TriOut in [[stage_in]]) {
 struct PresentParams {
     var forceOpaque: UInt32
     var swapRB: UInt32
+    var scaleX: Float
+    var scaleY: Float
 }
 
 struct TestPatternUniforms {
@@ -396,12 +404,13 @@ final class GpuHost {
     }
 
     /// Presents an ivshmem wl_shm buffer directly from the zero-copy MTLBuffer
-    /// onto the target CAMetalLayer drawable.
+    /// onto the target CAMetalLayer drawable (pinned 1:1 to top-left without stretching).
     func presentShm(layer: CAMetalLayer,
                     shmOffset: UInt64,
                     width: Int,
                     height: Int,
                     stride: Int,
+                    bufferScale: Int,
                     wlShmFormat: UInt32,
                     stagingTexture: inout MTLTexture?,
                     onCompleted: @escaping () -> Void) {
@@ -479,20 +488,35 @@ final class GpuHost {
             sourceTex = dst
         }
 
+        let dstScale = max(1.0, Float(layer.contentsScale))
+        let srcLogicalW = Float(max(1, width)) / Float(max(1, bufferScale))
+        let srcLogicalH = Float(max(1, height)) / Float(max(1, bufferScale))
+        let dstLogicalW = Float(drawable.texture.width) / dstScale
+        let dstLogicalH = Float(drawable.texture.height) / dstScale
+
         encodePresentQuad(commandBuffer: cb,
                           source: sourceTex,
                           drawable: drawable,
                           forceOpaque: Self.isOpaqueFormat(wlShmFormat),
-                          swapRB: false)
+                          swapRB: false,
+                          scaleX: dstLogicalW / srcLogicalW,
+                          scaleY: dstLogicalH / srcLogicalH)
         cb.addCompletedHandler { _ in onCompleted() }
-        cb.present(drawable)
-        cb.commit()
+        if layer.presentsWithTransaction {
+            cb.commit()
+            cb.waitUntilScheduled()
+            drawable.present()
+        } else {
+            cb.present(drawable)
+            cb.commit()
+        }
     }
 
     /// Presents a Host GPU MTLTexture (referenced by dma-buf host_resource_id)
-    /// onto the CAMetalLayer drawable with GPU-side MTLEvent synchronization.
+    /// onto the CAMetalLayer drawable (pinned 1:1 to top-left without stretching).
     func presentDmabuf(layer: CAMetalLayer,
                        hostResourceId: UInt64,
+                       bufferScale: Int,
                        drmFormat: UInt32,
                        onCompleted: @escaping () -> Void) {
         guard let res = lookupResource(hostResourceId) else {
@@ -510,21 +534,37 @@ final class GpuHost {
             cb.encodeWaitForEvent(res.customEvent ?? sharedEvent, value: res.fence)
         }
 
+        let dstScale = max(1.0, Float(layer.contentsScale))
+        let srcLogicalW = Float(max(1, res.texture.width)) / Float(max(1, bufferScale))
+        let srcLogicalH = Float(max(1, res.texture.height)) / Float(max(1, bufferScale))
+        let dstLogicalW = Float(drawable.texture.width) / dstScale
+        let dstLogicalH = Float(drawable.texture.height) / dstScale
+
         encodePresentQuad(commandBuffer: cb,
                           source: res.texture,
                           drawable: drawable,
                           forceOpaque: Self.isOpaqueFormat(drmFormat),
-                          swapRB: false)
+                          swapRB: false,
+                          scaleX: dstLogicalW / srcLogicalW,
+                          scaleY: dstLogicalH / srcLogicalH)
         cb.addCompletedHandler { _ in onCompleted() }
-        cb.present(drawable)
-        cb.commit()
+        if layer.presentsWithTransaction {
+            cb.commit()
+            cb.waitUntilScheduled()
+            drawable.present()
+        } else {
+            cb.present(drawable)
+            cb.commit()
+        }
     }
 
     private func encodePresentQuad(commandBuffer: MTLCommandBuffer,
                                    source: MTLTexture,
                                    drawable: CAMetalDrawable,
                                    forceOpaque: Bool,
-                                   swapRB: Bool) {
+                                   swapRB: Bool,
+                                   scaleX: Float,
+                                   scaleY: Float) {
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = drawable.texture
         rpd.colorAttachments[0].loadAction = .dontCare
@@ -532,7 +572,9 @@ final class GpuHost {
 
         var params = PresentParams(
             forceOpaque: forceOpaque ? 1 : 0,
-            swapRB: swapRB ? 1 : 0
+            swapRB: swapRB ? 1 : 0,
+            scaleX: scaleX,
+            scaleY: scaleY
         )
 
         if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) {
