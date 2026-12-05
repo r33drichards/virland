@@ -43,6 +43,22 @@ The proxy tries `vgpu_drm` first for every dma-buf (it refuses foreign
 buffers), then the virtio-gpu node. The guest Vulkan ICD binds v3 and keeps
 its own path.
 
+With virtio-gpu-gl the virtio-gpu device has a render node of its own,
+created at boot, so it takes `renderD128` and `vgpu_drm` (loaded later)
+becomes `renderD129`. Anything that named `vgpu_drm` by number must use its
+stable path instead, e.g. Chromium on ANGLE-Vulkan through the guest ICD:
+
+```bash
+VK_ICD_FILENAMES=~/vgpu-wayland/guest/icd/build/vgpu_icd.json chromium \
+    --ozone-platform=wayland --use-angle=vulkan \
+    --enable-features=VulkanFromANGLE,DefaultANGLEVulkan \
+    --render-node-override=/dev/dri/by-path/platform-vgpu_drm_nvdimm-render
+```
+
+Chromium cannot use virgl itself: its GPU process needs an ES 3.0 context
+from ANGLE, and ANGLE caps virgl at ES 2.0 because virgl (on UTM's
+ANGLE-Metal virglrenderer) reports `GL_MAX_SAMPLES` = 1, below ES 3.0's 4.
+
 ## Running
 
 QEMU must be the patched build with `iosurface-export` set and the usual vgpu
@@ -108,6 +124,10 @@ it does with other compositors, and then reuses them.
   wl_shm and Vulkan paths still present on the main thread.
 - IOSurfaces are global (`IOSurfaceLookup`); any local process can read them.
 - One export client per QEMU.
-- With libdecor's GTK plugin and no session bus/portal (e.g. over SSH),
-  libdecor clients such as `es2gears_wayland` hang in D-Bus before drawing:
-  this is unrelated to virgl (`LIBDECOR_PLUGIN_DIR=<empty dir>` avoids it).
+- Over SSH, without a graphical session for that user, the user's
+  `xdg-desktop-portal` cannot start its GTK/GNOME backends (each try waits
+  for a 25 s D-Bus timeout). GTK 4 asks it for settings before it opens the
+  display, so GTK apps show nothing for minutes; `GDK_DEBUG=no-portals`
+  avoids it. libdecor's GTK plugin hangs the same way in clients such as
+  `es2gears_wayland` (`LIBDECOR_PLUGIN_DIR=<empty dir>` avoids it). Neither
+  is specific to virgl.
