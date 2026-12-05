@@ -92,6 +92,16 @@ struct WlWriter {
         }
     }
 
+    /// wl_array of raw bytes (padded to 4).
+    mutating func appendArrayBytes(_ bytes: [UInt8]) {
+        appendU32(UInt32(bytes.count))
+        data.append(contentsOf: bytes)
+        let pad = (4 - (bytes.count & 3)) & 3
+        if pad > 0 {
+            data.append(contentsOf: repeatElement(UInt8(0), count: pad))
+        }
+    }
+
     static func encodeMessage(objectId: UInt32, opcode: UInt16, body: (inout WlWriter) -> Void = { _ in }) -> Data {
         var bodyWriter = WlWriter()
         body(&bodyWriter)

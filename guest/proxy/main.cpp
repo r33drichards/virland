@@ -63,6 +63,7 @@ enum class ObjType {
     LinuxDmabuf,
     DmabufParams,
     DmabufBuffer,
+    DmabufFeedback,
     Seat,
     Keyboard,
 };
@@ -133,6 +134,16 @@ struct OobEntry {
     std::vector<uint8_t> payload;
 };
 
+// A virtio-gpu (virgl) buffer imported by the proxy: kept open while the
+// client's params/wl_buffer exist, so the proxy can wait on it at commit.
+struct VirglBuffer {
+    VirglClient* virgl = nullptr;
+    VirglBo bo{};
+    ~VirglBuffer() {
+        if (virgl) virgl->close_bo(bo);
+    }
+};
+
 struct VkClientState {
     uint32_t id = 0;
     int fd = -1;
@@ -153,11 +164,21 @@ struct ClientState {
     std::vector<uint8_t> rx_bytes;
     std::deque<int> rx_fds;
 
+    // Guards the object tracking below: the client thread and the host
+    // reader thread (inspect_host_events) both update it.
+    std::mutex state_mu;
+
     std::unordered_map<uint32_t, ObjType> obj_types;
     std::unordered_map<uint32_t, std::shared_ptr<ShmPool>> shm_pools;
     std::unordered_map<uint32_t, ShmBuffer> shm_buffers;
     std::unordered_set<uint32_t> dmabuf_buffers;
     std::unordered_map<uint32_t, SurfaceState> surfaces;
+    // virgl buffers: params id -> buffer while being built, params id ->
+    // buffer while a create() awaits the host's created/failed, wl_buffer id
+    // -> buffer once created.
+    std::unordered_map<uint32_t, std::shared_ptr<VirglBuffer>> virgl_params;
+    std::unordered_map<uint32_t, std::shared_ptr<VirglBuffer>> virgl_creating;
+    std::unordered_map<uint32_t, std::shared_ptr<VirglBuffer>> virgl_buffers;
 
     ClientState(uint32_t cid, int sock_fd) : id(cid), fd(sock_fd) {
         obj_types[1] = ObjType::Display;
@@ -177,8 +198,8 @@ struct ClientState {
 
 class WaylandProxy {
 public:
-    WaylandProxy(DrmClient& drm, ControlTransport& transport)
-        : drm_(drm), transport_(transport) {}
+    WaylandProxy(DrmClient& drm, VirglClient& virgl, ControlTransport& transport)
+        : drm_(drm), virgl_(virgl), transport_(transport) {}
 
     void flush_gpu_doorbell_if_needed() {
         auto info = drm_.get_shm_info();
@@ -609,6 +630,7 @@ private:
     }
 
     bool process_client_messages(ClientState& c) {
+        std::lock_guard<std::mutex> state_lk(c.state_mu);
         size_t offset = 0;
         std::vector<uint8_t> batch_wire;
         std::vector<OobEntry> batch_oobs;
@@ -811,14 +833,20 @@ private:
             } else if (otype == ObjType::DmabufBuffer) {
                 if (opcode == 0) { // destroy
                     c.dmabuf_buffers.erase(obj_id);
+                    c.virgl_buffers.erase(obj_id);
                 }
             } else if (otype == ObjType::LinuxDmabuf) {
                 if (opcode == 1 && args_len >= 4) { // create_params(new_id)
                     uint32_t pid = read_u32(args);
                     c.obj_types[pid] = ObjType::DmabufParams;
+                } else if ((opcode == 2 || opcode == 3) && args_len >= 4) {
+                    // get_default_feedback(new_id) / get_surface_feedback(new_id, surface)
+                    c.obj_types[read_u32(args)] = ObjType::DmabufFeedback;
                 }
             } else if (otype == ObjType::DmabufParams) {
-                if (opcode == 1 && args_len >= 20) {
+                if (opcode == 0) { // destroy
+                    c.virgl_params.erase(obj_id);
+                } else if (opcode == 1 && args_len >= 20) {
                     // add(fd, plane_idx, offset, stride, modifier_hi, modifier_lo)
                     if (!flush_batch()) return false;
                     uint32_t plane_idx = read_u32(args);
@@ -833,11 +861,26 @@ private:
                     int dmabuf_fd = c.rx_fds.front();
                     c.rx_fds.pop_front();
 
-                    auto resolved = drm_.resolve_dmabuf(dmabuf_fd);
+                    // vgpu_drm first: it refuses foreign dma-bufs, whereas
+                    // virtio-gpu may wrap one in a new resource.
+                    auto resolved = drm_.resolve_dmabuf(dmabuf_fd, virgl_.is_open());
+                    std::optional<VirglBo> vbo;
+                    if (!resolved.has_value()) {
+                        vbo = virgl_.import(dmabuf_fd);
+                    }
                     ::close(dmabuf_fd);
 
                     vgpu_oob_dmabuf_host_ref ref{};
-                    if (resolved.has_value()) {
+                    if (vbo.has_value()) {
+                        auto vb = std::make_shared<VirglBuffer>();
+                        vb->virgl = &virgl_;
+                        vb->bo = *vbo;
+                        c.virgl_params[obj_id] = vb;
+                        ref.host_resource_id = vbo->res_id;
+                        ref.stride = dmabuf_stride;
+                        ref.offset = dmabuf_offset;
+                        ref.flags = VGPU_DMABUF_REF_VIRGL;
+                    } else if (resolved.has_value()) {
                         ref.host_resource_id = resolved->host_resource_id;
                         ref.width = resolved->width;
                         ref.height = resolved->height;
@@ -863,6 +906,9 @@ private:
                                   << ref.height << " stride=" << ref.stride << "\n";
                     }
                 } else if (opcode == 2) { // create(w, h, format, flags)
+                    if (auto it = c.virgl_params.find(obj_id); it != c.virgl_params.end()) {
+                        c.virgl_creating[obj_id] = it->second;
+                    }
                     if (!flush_batch()) return false;
                     flush_gpu_doorbell_if_needed();
                     flush_after = true;
@@ -873,6 +919,9 @@ private:
                     uint32_t buf_id = read_u32(args);
                     c.obj_types[buf_id] = ObjType::DmabufBuffer;
                     c.dmabuf_buffers.insert(buf_id);
+                    if (auto it = c.virgl_params.find(obj_id); it != c.virgl_params.end()) {
+                        c.virgl_buffers[buf_id] = it->second;
+                    }
                     flush_after = true;
                 }
             } else if (otype == ObjType::Surface) {
@@ -905,6 +954,14 @@ private:
                         if (auto bit = c.shm_buffers.find(surf.current_buffer_id);
                             bit != c.shm_buffers.end()) {
                             sync_shm_buffer(obj_id, surf, bit->second);
+                        } else if (auto vit = c.virgl_buffers.find(surf.current_buffer_id);
+                                   vit != c.virgl_buffers.end()) {
+                            // The host copies the resource as soon as it sees
+                            // the commit: let virgl finish rendering it first.
+                            if (!virgl_.wait(vit->second->bo)) {
+                                std::cerr << "[proxy] virgl wait failed on res "
+                                          << vit->second->bo.res_id << "\n";
+                            }
                         } else if (c.dmabuf_buffers.count(surf.current_buffer_id) > 0) {
                             if (!flush_batch()) return false;
                             flush_gpu_doorbell_if_needed();
@@ -932,7 +989,10 @@ private:
         return true;
     }
 
-    void inspect_host_events(ClientState& c, const uint8_t* wire, size_t len) {
+    // Also patches events in place: dma-buf feedback device ids name the host's
+    // placeholder, which is rewritten to the guest's virtio-gpu node.
+    void inspect_host_events(ClientState& c, uint8_t* wire, size_t len) {
+        std::lock_guard<std::mutex> state_lk(c.state_mu);
         size_t off = 0;
         while (len - off >= 8) {
             uint32_t obj_id = read_u32(wire + off);
@@ -941,7 +1001,7 @@ private:
             uint16_t msg_size = static_cast<uint16_t>(size_op >> 16);
             if (msg_size < 8 || off + msg_size > len) break;
 
-            const uint8_t* args = wire + off + 8;
+            uint8_t* args = wire + off + 8;
             size_t args_len = msg_size - 8;
 
             if (obj_id == 1 && opcode == 1 && args_len >= 4) {
@@ -951,15 +1011,30 @@ private:
                 c.shm_pools.erase(dead_id);
                 c.shm_buffers.erase(dead_id);
                 c.dmabuf_buffers.erase(dead_id);
+                c.virgl_buffers.erase(dead_id);
+                c.virgl_params.erase(dead_id);
                 c.surfaces.erase(dead_id);
             } else {
                 auto it = c.obj_types.find(obj_id);
-                if (it != c.obj_types.end() && it->second == ObjType::DmabufParams &&
-                    opcode == 0 && args_len >= 4) {
+                ObjType t = it != c.obj_types.end() ? it->second : ObjType::Unknown;
+                if (t == ObjType::DmabufParams && opcode == 0 && args_len >= 4) {
                     // zwp_linux_buffer_params_v1.created(new_id buffer)
                     uint32_t buf_id = read_u32(args);
                     c.obj_types[buf_id] = ObjType::DmabufBuffer;
                     c.dmabuf_buffers.insert(buf_id);
+                    if (auto vit = c.virgl_creating.find(obj_id); vit != c.virgl_creating.end()) {
+                        c.virgl_buffers[buf_id] = vit->second;
+                        c.virgl_creating.erase(vit);
+                    }
+                } else if (t == ObjType::DmabufParams && opcode == 1) {
+                    // zwp_linux_buffer_params_v1.failed
+                    c.virgl_creating.erase(obj_id);
+                } else if (t == ObjType::DmabufFeedback && (opcode == 2 || opcode == 4) &&
+                           args_len >= 4 + sizeof(dev_t) && read_u32(args) == sizeof(dev_t) &&
+                           virgl_.is_open()) {
+                    // zwp_linux_dmabuf_feedback_v1.main_device / tranche_target_device
+                    dev_t dev = virgl_.device_id();
+                    std::memcpy(args + 4, &dev, sizeof(dev));
                 }
             }
 
@@ -983,10 +1058,11 @@ private:
         size_t pos = sizeof(wh);
         if (pos + wh.wire_len > payload.size()) return;
 
-        const uint8_t* wire_data = payload.data() + pos;
+        std::vector<uint8_t> wire_copy(payload.data() + pos, payload.data() + pos + wh.wire_len);
+        const uint8_t* wire_data = wire_copy.data();
         pos += wh.wire_len;
 
-        inspect_host_events(*client, wire_data, wh.wire_len);
+        inspect_host_events(*client, wire_copy.data(), wh.wire_len);
 
         // Convert any VGPU_OOB_INLINE_BLOB descriptors into local memfds for SCM_RIGHTS
         std::vector<int> out_fds;
@@ -1059,6 +1135,7 @@ private:
     }
 
     DrmClient& drm_;
+    VirglClient& virgl_;
     ControlTransport& transport_;
 
     std::mutex doorbell_mu_;
@@ -1206,7 +1283,12 @@ int main(int argc, char** argv) {
         std::cerr << "[proxy] Vulkan RPC socket listening on " << vk_listen_path << "\n";
     }
 
-    WaylandProxy proxy(drm, transport);
+    VirglClient virgl;
+    if (!virgl.open_device()) {
+        std::cerr << "[proxy] no virtio-gpu render node: GL clients cannot use virgl buffers\n";
+    }
+
+    WaylandProxy proxy(drm, virgl, transport);
 
     std::thread reader_thread([&]() { proxy.host_reader_main(); });
     std::thread doorbell_thread([&]() { proxy.doorbell_thread_main(); });

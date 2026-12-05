@@ -14,6 +14,8 @@ private func printUsage() {
       --listen-unix <path>   Listen as Unix socket server at <path>
       --listen-tcp <port>    Listen as TCP server on 0.0.0.0:<port>
       --vk-icd <path>        Override host Vulkan ICD path (default: KosmicKrisp -> MoltenVK)
+      --virgl-export <path>  QEMU virtio-gpu-gl iosurface-export socket: show guest GL
+                             (Mesa virgl) windows by copying their buffers out of QEMU
       -v, --verbose          Enable verbose protocol logging
     \n
     """, stderr)
@@ -33,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let shmSizeBytes: Int
     private let endpoint: ControlEndpoint
     private let vkIcdPath: String?
+    private let virglExportPath: String?
     private let verbose: Bool
 
     private var shmRegion: ShmRegion?
@@ -42,11 +45,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var vkBridgeBox: VulkanBridgeBox?
     private var vkEngine: OpaquePointer?
 
-    init(shmPath: String, shmSizeBytes: Int, endpoint: ControlEndpoint, vkIcdPath: String?, verbose: Bool) {
+    init(shmPath: String, shmSizeBytes: Int, endpoint: ControlEndpoint, vkIcdPath: String?,
+         virglExportPath: String?, verbose: Bool) {
         self.shmPath = shmPath
         self.shmSizeBytes = shmSizeBytes
         self.endpoint = endpoint
         self.vkIcdPath = vkIcdPath
+        self.virglExportPath = virglExportPath
         self.verbose = verbose
     }
 
@@ -66,6 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let ctrl = ControlServer(endpoint: endpoint)
             let comp = WaylandCompositor(gpuHost: gpu, control: ctrl)
             comp.verbose = verbose
+            if let path = virglExportPath {
+                let vx = VirglExport(socketPath: path, device: device)
+                vx.verbose = verbose
+                comp.virglExport = vx
+                fputs("[host] virgl GL path enabled via \(path)\n", stderr)
+            }
 
             let box = VulkanBridgeBox(gpuHost: gpu, control: ctrl)
             self.vkBridgeBox = box
@@ -232,6 +243,7 @@ var shmPath = "/tmp/vgpu_shm.bin"
 var shmSizeMB = 256
 var endpoint: ControlEndpoint = .connectUnix("/tmp/vgpu_ctrl.sock")
 var vkIcdPath: String? = nil
+var virglExportPath: String? = nil
 var verbose = false
 
 let args = CommandLine.arguments
@@ -263,6 +275,10 @@ while idx < args.count {
         idx += 1
         guard idx < args.count else { printUsage(); exit(1) }
         vkIcdPath = args[idx]
+    case "--virgl-export":
+        idx += 1
+        guard idx < args.count else { printUsage(); exit(1) }
+        virglExportPath = args[idx]
     case "-v", "--verbose":
         verbose = true
     default:
@@ -280,6 +296,7 @@ let delegate = AppDelegate(
     shmSizeBytes: shmSizeMB * 1024 * 1024,
     endpoint: endpoint,
     vkIcdPath: vkIcdPath,
+    virglExportPath: virglExportPath,
     verbose: verbose
 )
 app.delegate = delegate

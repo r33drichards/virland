@@ -303,8 +303,13 @@ struct vgpu_oob_dmabuf_host_ref {
     uint32_t format; /* DRM fourcc */
     uint32_t stride;
     uint32_t offset;
-    uint32_t flags;
+    uint32_t flags;  /* VGPU_BO_* of the vgpu_drm BO, or VGPU_DMABUF_REF_VIRGL */
 };
+
+/* The dma-buf is a virtio-gpu (virgl) resource, not a vgpu_drm BO:
+ * host_resource_id is its virtio-gpu resource id, which the host exports
+ * from QEMU (virtio-gpu-gl iosurface-export) when the buffer is committed. */
+#define VGPU_DMABUF_REF_VIRGL (1U << 31)
 
 VGPU_STATIC_ASSERT(sizeof(struct vgpu_oob_dmabuf_host_ref) == 32,
                    "vgpu_oob_dmabuf_host_ref must be 32 bytes");

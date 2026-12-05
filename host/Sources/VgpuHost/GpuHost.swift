@@ -524,24 +524,39 @@ final class GpuHost {
             onCompleted()
             return
         }
+        presentTexture(layer: layer, texture: res.texture, bufferScale: bufferScale,
+                       drmFormat: drmFormat,
+                       waitEvent: res.fence > 0 ? (res.customEvent ?? sharedEvent) : nil,
+                       waitValue: res.fence, onCompleted: onCompleted)
+    }
+
+    /// Presents any MTLTexture (e.g. an IOSurface exported by QEMU for a virgl
+    /// buffer) onto the layer, pinned 1:1 to the top-left like presentDmabuf.
+    func presentTexture(layer: CAMetalLayer,
+                        texture: MTLTexture,
+                        bufferScale: Int,
+                        drmFormat: UInt32,
+                        waitEvent: MTLEvent? = nil,
+                        waitValue: UInt64 = 0,
+                        onCompleted: @escaping () -> Void) {
         guard let drawable = layer.nextDrawable(),
               let cb = presentCommandQueue.makeCommandBuffer() else {
             onCompleted()
             return
         }
 
-        if res.fence > 0 {
-            cb.encodeWaitForEvent(res.customEvent ?? sharedEvent, value: res.fence)
+        if let ev = waitEvent {
+            cb.encodeWaitForEvent(ev, value: waitValue)
         }
 
         let dstScale = max(1.0, Float(layer.contentsScale))
-        let srcLogicalW = Float(max(1, res.texture.width)) / Float(max(1, bufferScale))
-        let srcLogicalH = Float(max(1, res.texture.height)) / Float(max(1, bufferScale))
+        let srcLogicalW = Float(max(1, texture.width)) / Float(max(1, bufferScale))
+        let srcLogicalH = Float(max(1, texture.height)) / Float(max(1, bufferScale))
         let dstLogicalW = Float(drawable.texture.width) / dstScale
         let dstLogicalH = Float(drawable.texture.height) / dstScale
 
         encodePresentQuad(commandBuffer: cb,
-                          source: res.texture,
+                          source: texture,
                           drawable: drawable,
                           forceOpaque: Self.isOpaqueFormat(drmFormat),
                           swapRB: false,

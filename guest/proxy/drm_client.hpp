@@ -2,8 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <sys/types.h>
 
 #include "protocol.h"
 
@@ -44,7 +47,8 @@ public:
 
     // Resolves a dma-buf FD via PRIME_FD_TO_HANDLE + DRM_IOCTL_VGPU_GET_INFO.
     // Does NOT close dmabuf_fd (caller manages FD ownership).
-    std::optional<ResolvedDmabuf> resolve_dmabuf(int dmabuf_fd);
+    // quiet: a dma-buf that is not a vgpu_drm BO is expected (no error log).
+    std::optional<ResolvedDmabuf> resolve_dmabuf(int dmabuf_fd, bool quiet = false);
 
     std::optional<drm_vgpu_get_shm_info> get_shm_info();
 
@@ -56,4 +60,44 @@ private:
 
     int fd_ = -1;
     std::string path_;
+};
+
+// virtio-gpu (virgl) render node: the GL path. Mesa's virgl driver allocates
+// window buffers here when the compositor's dma-buf feedback names this node.
+// The proxy imports each buffer once to learn its virtio-gpu resource id
+// (which the host exports from QEMU), and waits on it before each commit.
+struct VirglBo {
+    uint32_t handle = 0;
+    uint32_t res_id = 0;
+};
+
+class VirglClient {
+public:
+    VirglClient() = default;
+    ~VirglClient();
+
+    VirglClient(const VirglClient&) = delete;
+    VirglClient& operator=(const VirglClient&) = delete;
+
+    // Opens the first /dev/dri/renderD* whose driver is "virtio_gpu".
+    bool open_device();
+    bool is_open() const { return fd_ >= 0; }
+    const std::string& device_path() const { return path_; }
+    dev_t device_id() const { return rdev_; }
+
+    // Imports a dma-buf; nullopt if it is not a virtio-gpu buffer.
+    // Does NOT close dmabuf_fd. Release the BO with close_bo().
+    std::optional<VirglBo> import(int dmabuf_fd);
+    // Waits until the host has finished all rendering queued on the BO.
+    bool wait(const VirglBo& bo);
+    void close_bo(VirglBo& bo);
+
+private:
+    int fd_ = -1;
+    std::string path_;
+    dev_t rdev_ = 0;
+    // PRIME import returns the same GEM handle for the same buffer on one fd,
+    // so handles are refcounted: two wl_buffers may share one dma-buf.
+    std::mutex refs_mu_;
+    std::unordered_map<uint32_t, int> refs_;
 };

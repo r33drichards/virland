@@ -13,6 +13,21 @@ final class WaylandCompositor: CompositorWindowDelegate {
     private let gpuHost: GpuHost
     private let control: ControlServer
     var verbose = false
+    /// Set when QEMU's virgl IOSurface export is available: GL clients then
+    /// get linux-dmabuf v4 feedback naming the guest's virtio-gpu node (the
+    /// proxy fills in the device), so Mesa renders with virgl.
+    var virglExport: VirglExport?
+
+    /// vgpu_oob_dmabuf_host_ref.flags: VGPU_DMABUF_REF_VIRGL (protocol.h)
+    private static let dmabufRefVirgl: UInt32 = 1 << 31
+    private static let dmabufFormats: [UInt32] = [
+        VGPU_FORMAT_XRGB8888,
+        VGPU_FORMAT_ARGB8888,
+        VGPU_FORMAT_XBGR8888,
+        VGPU_FORMAT_ABGR8888,
+    ]
+    private static let modLinear: UInt64 = 0
+    private static let modInvalid: UInt64 = 0x00FF_FFFF_FFFF_FFFF
 
     private var serialCounter: UInt32 = 1
     private var clients: [UInt32: ClientContext] = [:]
@@ -54,6 +69,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
         case xdgPopup(XdgPopupObj)
         case linuxDmabuf
         case dmabufParams(DmabufParamsObj)
+        case dmabufFeedback
         case seat
         case pointer
         case keyboard
@@ -78,6 +94,8 @@ final class WaylandCompositor: CompositorWindowDelegate {
     enum BufferBacking {
         case shm(pool: ShmPoolObj, offset: Int, width: Int, height: Int, stride: Int, format: UInt32)
         case dmabuf(hostResourceId: UInt64, width: Int, height: Int, format: UInt32, stride: Int)
+        /// virtio-gpu resource rendered by Mesa virgl; copied out of QEMU on commit
+        case virgl(resId: UInt32, width: Int, height: Int, format: UInt32)
     }
 
     final class BufferObj {
@@ -95,6 +113,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
         var offset: UInt32 = 0
         var stride: UInt32 = 0
         var hasPlane = false
+        var virgl = false
     }
 
     final class XdgPositionerObj {
@@ -359,6 +378,9 @@ final class WaylandCompositor: CompositorWindowDelegate {
         case .buffer(let buf):
             if opcode == 0 { // destroy
                 buf.destroyed = true
+                if case .virgl(let resId, _, _, _) = buf.backing {
+                    virglExport?.release(resId: resId)
+                }
                 ctx.objects.removeValue(forKey: objectId)
                 sendDeleteId(ctx, id: objectId)
             }
@@ -378,6 +400,11 @@ final class WaylandCompositor: CompositorWindowDelegate {
             handleLinuxDmabuf(ctx: ctx, objId: objectId, opcode: opcode, r: &r)
         case .dmabufParams(let params):
             handleDmabufParams(ctx: ctx, paramsId: objectId, params: params, opcode: opcode, r: &r)
+        case .dmabufFeedback:
+            if opcode == 0 { // destroy
+                ctx.objects.removeValue(forKey: objectId)
+                sendDeleteId(ctx, id: objectId)
+            }
         case .seat:
             handleSeat(ctx: ctx, objId: objectId, opcode: opcode, r: &r)
         case .pointer:
@@ -441,7 +468,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
                 (1, "wl_compositor", 5),
                 (2, "wl_shm", 1),
                 (3, "xdg_wm_base", 5),
-                (4, "zwp_linux_dmabuf_v1", 3),
+                (4, "zwp_linux_dmabuf_v1", virglExport != nil ? 4 : 3),
                 (5, "wl_seat", 7),
                 (6, "wl_output", 4),
                 (7, "wl_subcompositor", 1),
@@ -503,14 +530,10 @@ final class WaylandCompositor: CompositorWindowDelegate {
 
         case "zwp_linux_dmabuf_v1":
             ctx.objects[newId] = .linuxDmabuf
+            // v4 clients get formats from feedback objects instead
+            guard ver < 4 else { break }
             var out = Data()
-            let fmts: [UInt32] = [
-                VGPU_FORMAT_XRGB8888,
-                VGPU_FORMAT_ARGB8888,
-                VGPU_FORMAT_XBGR8888,
-                VGPU_FORMAT_ABGR8888,
-            ]
-            for fmt in fmts {
+            for fmt in Self.dmabufFormats {
                 out.append(WlWriter.encodeMessage(objectId: newId, opcode: 0) { w in
                     w.appendU32(fmt)
                 })
@@ -711,9 +734,52 @@ final class WaylandCompositor: CompositorWindowDelegate {
         case 1: // create_params(new_id)
             guard let pid = r.readU32() else { return }
             ctx.objects[pid] = .dmabufParams(DmabufParamsObj())
+        case 2, 3: // get_default_feedback(new_id) / get_surface_feedback(new_id, surface)
+            guard let fid = r.readU32() else { return }
+            ctx.objects[fid] = .dmabufFeedback
+            sendDmabufFeedback(ctx: ctx, feedbackId: fid)
         default:
             break
         }
+    }
+
+    /// One tranche: every format, LINEAR or implicit modifier, on the main
+    /// device. The device id is a placeholder the guest proxy replaces with
+    /// its virtio-gpu render node (dev_t), which makes Mesa pick virgl.
+    private func sendDmabufFeedback(ctx: ClientContext, feedbackId fid: UInt32) {
+        var table = [UInt8]()
+        var indices = [UInt8]()
+        for fmt in Self.dmabufFormats {
+            for modifier in [Self.modLinear, Self.modInvalid] {
+                let idx = UInt16(table.count / 16)
+                withUnsafeBytes(of: fmt.littleEndian) { table.append(contentsOf: $0) }
+                table.append(contentsOf: [0, 0, 0, 0])
+                withUnsafeBytes(of: modifier.littleEndian) { table.append(contentsOf: $0) }
+                withUnsafeBytes(of: idx.littleEndian) { indices.append(contentsOf: $0) }
+            }
+        }
+        let placeholderDev = [UInt8](repeating: 0, count: 8)
+
+        var out = Data()
+        // format_table(fd, size): the fd travels as an inline blob
+        out.append(WlWriter.encodeMessage(objectId: fid, opcode: 1) { w in
+            w.appendU32(UInt32(table.count))
+        })
+        out.append(WlWriter.encodeMessage(objectId: fid, opcode: 2) { w in // main_device
+            w.appendArrayBytes(placeholderDev)
+        })
+        out.append(WlWriter.encodeMessage(objectId: fid, opcode: 4) { w in // tranche_target_device
+            w.appendArrayBytes(placeholderDev)
+        })
+        out.append(WlWriter.encodeMessage(objectId: fid, opcode: 5) { w in // tranche_formats
+            w.appendArrayBytes(indices)
+        })
+        out.append(WlWriter.encodeMessage(objectId: fid, opcode: 6) { w in // tranche_flags
+            w.appendU32(0)
+        })
+        out.append(WlWriter.encodeMessage(objectId: fid, opcode: 3)) // tranche_done
+        out.append(WlWriter.encodeMessage(objectId: fid, opcode: 0)) // done
+        sendEvents(ctx.id, wire: out, inlineBlobs: [Data(table)])
     }
 
     private func handleDmabufParams(ctx: ClientContext, paramsId: UInt32, params: DmabufParamsObj, opcode: UInt16, r: inout WlReader) {
@@ -735,6 +801,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
                 return
             }
             params.hostResourceId = ref.host_resource_id
+            params.virgl = (ref.flags & Self.dmabufRefVirgl) != 0
             params.offset = offset
             params.stride = stride > 0 ? stride : ref.stride
             params.hasPlane = ref.host_resource_id != 0
@@ -750,13 +817,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
                 return
             }
             let bufId = ctx.allocServerId()
-            let buf = BufferObj(id: bufId, backing: .dmabuf(
-                hostResourceId: params.hostResourceId,
-                width: Int(width),
-                height: Int(height),
-                format: format,
-                stride: Int(params.stride)
-            ))
+            let buf = BufferObj(id: bufId, backing: dmabufBacking(params, width, height, format))
             ctx.objects[bufId] = .buffer(buf)
             let msg = WlWriter.encodeMessage(objectId: paramsId, opcode: 0) { w in
                 w.appendU32(bufId)
@@ -769,18 +830,22 @@ final class WaylandCompositor: CompositorWindowDelegate {
                   let height = r.readI32(),
                   let format = r.readU32(),
                   let _ = r.readU32() else { return }
-            let buf = BufferObj(id: bufId, backing: .dmabuf(
-                hostResourceId: params.hostResourceId,
-                width: Int(width),
-                height: Int(height),
-                format: format,
-                stride: Int(params.stride)
-            ))
+            let buf = BufferObj(id: bufId, backing: dmabufBacking(params, width, height, format))
             ctx.objects[bufId] = .buffer(buf)
 
         default:
             break
         }
+    }
+
+    private func dmabufBacking(_ params: DmabufParamsObj, _ width: Int32, _ height: Int32,
+                               _ format: UInt32) -> BufferBacking {
+        if params.virgl {
+            return .virgl(resId: UInt32(truncatingIfNeeded: params.hostResourceId),
+                          width: Int(width), height: Int(height), format: format)
+        }
+        return .dmabuf(hostResourceId: params.hostResourceId, width: Int(width),
+                       height: Int(height), format: format, stride: Int(params.stride))
     }
 
     private func handleXdgWmBase(ctx: ClientContext, objId: UInt32, opcode: UInt16, r: inout WlReader) {
@@ -1094,6 +1159,8 @@ final class WaylandCompositor: CompositorWindowDelegate {
             bufW = w; bufH = h; hasAlpha = (fmt == 0)
         case .dmabuf(_, let w, let h, let fmt, _):
             bufW = w; bufH = h; hasAlpha = !GpuHost.isOpaqueFormat(fmt)
+        case .virgl(_, let w, let h, let fmt):
+            bufW = w; bufH = h; hasAlpha = !GpuHost.isOpaqueFormat(fmt)
         }
 
         let logicalW = max(1, bufW / max(1, surf.bufferScale))
@@ -1211,6 +1278,19 @@ final class WaylandCompositor: CompositorWindowDelegate {
             gpuHost.presentDmabuf(
                 layer: win.metalLayer,
                 hostResourceId: hostResId,
+                bufferScale: surf.bufferScale,
+                drmFormat: fmt,
+                onCompleted: onDone
+            )
+
+        case .virgl(let resId, _, _, let fmt):
+            guard let tex = virglExport?.export(resId: resId) else {
+                onDone()
+                return
+            }
+            gpuHost.presentTexture(
+                layer: win.metalLayer,
+                texture: tex,
                 bufferScale: surf.bufferScale,
                 drmFormat: fmt,
                 onCompleted: onDone

@@ -3,10 +3,12 @@
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
+#include <drm/virtgpu_drm.h>
 #include <fcntl.h>
 #include <iostream>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -135,13 +137,13 @@ void DrmClient::free_direct_shm(DirectShmSlot& slot) {
     slot.size = 0;
 }
 
-std::optional<ResolvedDmabuf> DrmClient::resolve_dmabuf(int dmabuf_fd) {
+std::optional<ResolvedDmabuf> DrmClient::resolve_dmabuf(int dmabuf_fd, bool quiet) {
     if (fd_ < 0 || dmabuf_fd < 0) return std::nullopt;
 
     drm_prime_handle prime{};
     prime.fd = dmabuf_fd;
     if (::ioctl(fd_, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) < 0) {
-        std::cerr << "[drm] DRM_IOCTL_PRIME_FD_TO_HANDLE failed: "
+        if (!quiet) std::cerr << "[drm] DRM_IOCTL_PRIME_FD_TO_HANDLE failed: "
                   << std::strerror(errno) << "\n";
         return std::nullopt;
     }
@@ -183,4 +185,90 @@ std::optional<drm_vgpu_get_shm_info> DrmClient::get_shm_info() {
 bool DrmClient::wait_doorbell(drm_vgpu_wait_doorbell& arg) {
     if (fd_ < 0) return false;
     return ::ioctl(fd_, DRM_IOCTL_VGPU_WAIT_DOORBELL, &arg) == 0;
+}
+
+// ---------------------------------------------------------------------------
+// VirglClient
+
+VirglClient::~VirglClient() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+bool VirglClient::open_device() {
+    DIR* dir = ::opendir("/dev/dri");
+    if (!dir) return false;
+    std::vector<std::string> candidates;
+    while (dirent* ent = ::readdir(dir)) {
+        if (std::strncmp(ent->d_name, "renderD", 7) == 0) {
+            candidates.push_back(std::string("/dev/dri/") + ent->d_name);
+        }
+    }
+    ::closedir(dir);
+
+    for (const auto& cand : candidates) {
+        int fd = ::open(cand.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        char name[64] = {};
+        drm_version ver{};
+        ver.name_len = sizeof(name) - 1;
+        ver.name = name;
+        struct stat st{};
+        if (::ioctl(fd, DRM_IOCTL_VERSION, &ver) == 0 &&
+            std::string(name) == "virtio_gpu" && ::fstat(fd, &st) == 0) {
+            fd_ = fd;
+            path_ = cand;
+            rdev_ = st.st_rdev;
+            std::cerr << "[virgl] virtio-gpu render node at " << path_ << "\n";
+            return true;
+        }
+        ::close(fd);
+    }
+    return false;
+}
+
+std::optional<VirglBo> VirglClient::import(int dmabuf_fd) {
+    if (fd_ < 0 || dmabuf_fd < 0) return std::nullopt;
+    drm_prime_handle prime{};
+    prime.fd = dmabuf_fd;
+    if (::ioctl(fd_, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) < 0) {
+        return std::nullopt;
+    }
+    drm_virtgpu_resource_info info{};
+    info.bo_handle = prime.handle;
+    if (::ioctl(fd_, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, &info) < 0 || info.res_handle == 0) {
+        std::cerr << "[virgl] RESOURCE_INFO failed: " << std::strerror(errno) << "\n";
+        drm_gem_close close_req{prime.handle, 0};
+        ::ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &close_req);
+        return std::nullopt;
+    }
+    {
+        std::lock_guard<std::mutex> lk(refs_mu_);
+        refs_[prime.handle]++;
+    }
+    return VirglBo{prime.handle, info.res_handle};
+}
+
+bool VirglClient::wait(const VirglBo& bo) {
+    if (fd_ < 0 || bo.handle == 0) return false;
+    drm_virtgpu_3d_wait w{};
+    w.handle = bo.handle;
+    while (::ioctl(fd_, DRM_IOCTL_VIRTGPU_WAIT, &w) < 0) {
+        if (errno != EINTR && errno != EAGAIN) return false;
+    }
+    return true;
+}
+
+void VirglClient::close_bo(VirglBo& bo) {
+    bool last = false;
+    if (bo.handle != 0) {
+        std::lock_guard<std::mutex> lk(refs_mu_);
+        auto it = refs_.find(bo.handle);
+        last = it == refs_.end() || --it->second <= 0;
+        if (it != refs_.end() && it->second <= 0) refs_.erase(it);
+    }
+    if (fd_ >= 0 && bo.handle != 0 && last) {
+        drm_gem_close close_req{bo.handle, 0};
+        ::ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &close_req);
+    }
+    bo = VirglBo{};
 }
