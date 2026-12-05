@@ -112,6 +112,7 @@ struct VgpuCommandBuffer {
     VK_LOADER_DATA loader_data;
     VgpuDevice* device = nullptr;
     uint64_t id = 0;
+    VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     VkCommandBufferUsageFlags usage_flags = 0;
     ByteWriter stream;
     bool recorded = false;
@@ -226,10 +227,16 @@ static const VkExtensionProperties kInstanceExtensions[] = {
 static const VkExtensionProperties kDeviceExtensions[] = {
     { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION },
     { VK_KHR_MAINTENANCE1_EXTENSION_NAME, VK_KHR_MAINTENANCE1_SPEC_VERSION },
+    { VK_KHR_MAINTENANCE2_EXTENSION_NAME, VK_KHR_MAINTENANCE2_SPEC_VERSION },
+    { VK_KHR_MAINTENANCE3_EXTENSION_NAME, VK_KHR_MAINTENANCE3_SPEC_VERSION },
     { VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_SPEC_VERSION },
     { VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION },
     { VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_BIND_MEMORY_2_SPEC_VERSION },
     { VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME, VK_KHR_DRIVER_PROPERTIES_SPEC_VERSION },
+    { VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, VK_KHR_IMAGE_FORMAT_LIST_SPEC_VERSION },
+    { VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME, VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_SPEC_VERSION },
+    { VK_KHR_RELAXED_BLOCK_LAYOUT_EXTENSION_NAME, VK_KHR_RELAXED_BLOCK_LAYOUT_SPEC_VERSION },
+    { VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, VK_EXT_PROVOKING_VERTEX_SPEC_VERSION },
 };
 
 /* ============================================================================
@@ -340,13 +347,113 @@ VKAPI_ATTR void VKAPI_CALL vgpu_GetPhysicalDeviceProperties(VkPhysicalDevice pd,
 VKAPI_ATTR void VKAPI_CALL vgpu_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2* pProps) {
     auto* vpd = from_handle<VgpuPhysicalDevice>(pd);
     pProps->properties = vpd->props;
+    constexpr VkDeviceSize kMaxAllocSize = 1ULL * 1024ULL * 1024ULL * 1024ULL; /* 1 GiB */
+    constexpr uint32_t kMaxPerSetDesc = 1024;
     for (auto* p = static_cast<VkBaseOutStructure*>(pProps->pNext); p != nullptr; p = p->pNext) {
-        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
-            auto* dp = reinterpret_cast<VkPhysicalDeviceDriverProperties*>(p);
-            dp->driverID = VK_DRIVER_ID_MESA_KOSMICKRISP;
-            std::strncpy(dp->driverName, "vgpu-wayland", VK_MAX_DRIVER_NAME_SIZE - 1);
-            std::strncpy(dp->driverInfo, "Hypervisor-decoupled Vulkan -> Apple Metal", VK_MAX_DRIVER_INFO_SIZE - 1);
-            dp->conformanceVersion = {1, 2, 0, 0};
+        switch (p->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
+                auto* dp = reinterpret_cast<VkPhysicalDeviceDriverProperties*>(p);
+                dp->driverID = VK_DRIVER_ID_MESA_KOSMICKRISP;
+                std::strncpy(dp->driverName, "vgpu-wayland", VK_MAX_DRIVER_NAME_SIZE - 1);
+                dp->driverName[VK_MAX_DRIVER_NAME_SIZE - 1] = '\0';
+                std::strncpy(dp->driverInfo, "Hypervisor-decoupled Vulkan -> Apple Metal", VK_MAX_DRIVER_INFO_SIZE - 1);
+                dp->driverInfo[VK_MAX_DRIVER_INFO_SIZE - 1] = '\0';
+                dp->conformanceVersion = {1, 2, 0, 0};
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: {
+                auto* m3 = reinterpret_cast<VkPhysicalDeviceMaintenance3Properties*>(p);
+                m3->maxPerSetDescriptors = kMaxPerSetDesc;
+                m3->maxMemoryAllocationSize = kMaxAllocSize;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
+                auto* sg = reinterpret_cast<VkPhysicalDeviceSubgroupProperties*>(p);
+                sg->subgroupSize = 32;
+                sg->supportedStages = VK_SHADER_STAGE_ALL;
+                sg->supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
+                                          VK_SUBGROUP_FEATURE_VOTE_BIT |
+                                          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                                          VK_SUBGROUP_FEATURE_BALLOT_BIT |
+                                          VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+                                          VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+                                          VK_SUBGROUP_FEATURE_QUAD_BIT;
+                sg->quadOperationsInAllStages = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES: {
+                auto* mv = reinterpret_cast<VkPhysicalDeviceMultiviewProperties*>(p);
+                mv->maxMultiviewViewCount = 6;
+                mv->maxMultiviewInstanceIndex = 0x7fffffff;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES: {
+                auto* pc = reinterpret_cast<VkPhysicalDevicePointClippingProperties*>(p);
+                pc->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
+                auto* id = reinterpret_cast<VkPhysicalDeviceIDProperties*>(p);
+                std::memset(id->deviceUUID, 0x56, sizeof(id->deviceUUID));
+                std::memset(id->driverUUID, 0x47, sizeof(id->driverUUID));
+                std::memset(id->deviceLUID, 0, sizeof(id->deviceLUID));
+                id->deviceNodeMask = 1;
+                id->deviceLUIDValid = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES: {
+                auto* dr = reinterpret_cast<VkPhysicalDeviceDepthStencilResolveProperties*>(p);
+                dr->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                dr->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                dr->independentResolveNone = VK_FALSE;
+                dr->independentResolve = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
+                auto* v11 = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(p);
+                std::memset(v11->deviceUUID, 0x56, sizeof(v11->deviceUUID));
+                std::memset(v11->driverUUID, 0x47, sizeof(v11->driverUUID));
+                v11->deviceNodeMask = 1;
+                v11->deviceLUIDValid = VK_FALSE;
+                v11->subgroupSize = 32;
+                v11->subgroupSupportedStages = VK_SHADER_STAGE_ALL;
+                v11->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
+                                                   VK_SUBGROUP_FEATURE_VOTE_BIT |
+                                                   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                                                   VK_SUBGROUP_FEATURE_BALLOT_BIT |
+                                                   VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+                                                   VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+                                                   VK_SUBGROUP_FEATURE_QUAD_BIT;
+                v11->subgroupQuadOperationsInAllStages = VK_TRUE;
+                v11->pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+                v11->maxMultiviewViewCount = 6;
+                v11->maxMultiviewInstanceIndex = 0x7fffffff;
+                v11->protectedNoFault = VK_FALSE;
+                v11->maxPerSetDescriptors = kMaxPerSetDesc;
+                v11->maxMemoryAllocationSize = kMaxAllocSize;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
+                auto* v12 = reinterpret_cast<VkPhysicalDeviceVulkan12Properties*>(p);
+                v12->driverID = VK_DRIVER_ID_MESA_KOSMICKRISP;
+                std::strncpy(v12->driverName, "vgpu-wayland", VK_MAX_DRIVER_NAME_SIZE - 1);
+                v12->driverName[VK_MAX_DRIVER_NAME_SIZE - 1] = '\0';
+                std::strncpy(v12->driverInfo, "Hypervisor-decoupled Vulkan -> Apple Metal", VK_MAX_DRIVER_INFO_SIZE - 1);
+                v12->driverInfo[VK_MAX_DRIVER_INFO_SIZE - 1] = '\0';
+                v12->conformanceVersion = {1, 2, 0, 0};
+                v12->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                v12->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                v12->maxTimelineSemaphoreValueDifference = 0x7fffffffULL;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT: {
+                auto* pv = reinterpret_cast<VkPhysicalDeviceProvokingVertexPropertiesEXT*>(p);
+                pv->provokingVertexModePerPipeline = VK_TRUE;
+                pv->transformFeedbackPreservesTriangleFanProvokingVertex = VK_TRUE;
+                break;
+            }
+            default:
+                break;
         }
     }
 }
@@ -357,6 +464,13 @@ VKAPI_ATTR void VKAPI_CALL vgpu_GetPhysicalDeviceFeatures(VkPhysicalDevice pd, V
 
 VKAPI_ATTR void VKAPI_CALL vgpu_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2* pFeats) {
     pFeats->features = from_handle<VgpuPhysicalDevice>(pd)->feats;
+    for (auto* p = static_cast<VkBaseOutStructure*>(pFeats->pNext); p != nullptr; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT) {
+            auto* pv = reinterpret_cast<VkPhysicalDeviceProvokingVertexFeaturesEXT*>(p);
+            pv->provokingVertexLast = VK_TRUE;
+            pv->transformFeedbackPreservesProvokingVertex = VK_FALSE;
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL vgpu_GetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties* pProps) {
@@ -541,6 +655,11 @@ VKAPI_ATTR void VKAPI_CALL vgpu_GetDeviceQueue(VkDevice device, uint32_t family,
     dev->queue.family_index = family;
     dev->queue.queue_index = idx;
     *pQueue = to_handle<VkQueue>(&dev->queue);
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue) {
+    vgpu_GetDeviceQueue(device, pQueueInfo ? pQueueInfo->queueFamilyIndex : 0,
+                        pQueueInfo ? pQueueInfo->queueIndex : 0, pQueue);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vgpu_DeviceWaitIdle(VkDevice device) {
@@ -1028,6 +1147,11 @@ VKAPI_ATTR void VKAPI_CALL vgpu_DestroyDescriptorSetLayout(VkDevice device, VkDe
     delete h;
 }
 
+VKAPI_ATTR void VKAPI_CALL vgpu_GetDescriptorSetLayoutSupport(
+    VkDevice, const VkDescriptorSetLayoutCreateInfo*, VkDescriptorSetLayoutSupport* pSupport) {
+    if (pSupport) pSupport->supported = VK_TRUE;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateDescriptorPool(
     VkDevice device, const VkDescriptorPoolCreateInfo* pInfo, const VkAllocationCallbacks*, VkDescriptorPool* pDP) {
     auto* dev = from_handle<VgpuDevice>(device);
@@ -1473,6 +1597,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_AllocateCommandBuffers(
         set_loader_magic_value(cb);
         cb->device = dev;
         cb->id = alloc_id();
+        cb->level = pInfo->level;
         pCmds[i] = to_handle<VkCommandBuffer>(cb);
     }
     return VK_SUCCESS;
@@ -1484,13 +1609,17 @@ VKAPI_ATTR void VKAPI_CALL vgpu_FreeCommandBuffers(
     for (uint32_t i = 0; i < count; ++i) {
         if (!pCmds[i]) continue;
         auto* cb = from_handle<VgpuCommandBuffer>(pCmds[i]);
-        ByteWriter w;
-        w.write_u64(dev->id);
-        w.write_u64(cb->id);
-        dev->instance->channel.call_async(VGPU_VK_OP_FREE_CMD_BUFFER, w);
+        if (cb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+            ByteWriter w;
+            w.write_u64(dev->id);
+            w.write_u64(cb->id);
+            dev->instance->channel.call_async(VGPU_VK_OP_FREE_CMD_BUFFER, w);
+        }
         delete cb;
     }
 }
+
+VKAPI_ATTR void VKAPI_CALL vgpu_TrimCommandPool(VkDevice, VkCommandPool, VkCommandPoolTrimFlags) {}
 
 VKAPI_ATTR VkResult VKAPI_CALL vgpu_ResetCommandBuffer(VkCommandBuffer cmd, VkCommandBufferResetFlags) {
     auto* cb = from_handle<VgpuCommandBuffer>(cmd);
@@ -1510,6 +1639,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_BeginCommandBuffer(VkCommandBuffer cmd, cons
 VKAPI_ATTR VkResult VKAPI_CALL vgpu_EndCommandBuffer(VkCommandBuffer cmd) {
     auto* cb = from_handle<VgpuCommandBuffer>(cmd);
     cb->recorded = true;
+    if (cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+        /* Secondary command buffers are inlined directly on vkCmdExecuteCommands */
+        return VK_SUCCESS;
+    }
     ByteWriter w(cb->stream.size() + 32);
     w.write_u64(cb->device->id);
     w.write_u64(cb->id);
@@ -1523,20 +1656,33 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_EndCommandBuffer(VkCommandBuffer cmd) {
 /* vkCmd* recorders (zero RPC during recording; flushed in one batch on EndCommandBuffer) */
 
 VKAPI_ATTR void VKAPI_CALL vgpu_CmdBeginRenderPass(
-    VkCommandBuffer cmd, const VkRenderPassBeginInfo* pInfo, VkSubpassContents contents) {
+    VkCommandBuffer cmd, const VkRenderPassBeginInfo* pInfo, VkSubpassContents) {
     auto& s = from_handle<VgpuCommandBuffer>(cmd)->stream;
     s.write_u32(VGPU_VK_CMD_BEGIN_RENDER_PASS);
     s.write_u64(handle_id(pInfo->renderPass));
     s.write_u64(handle_id(pInfo->framebuffer));
     s.write_pod(pInfo->renderArea);
     s.write_array(pInfo->pClearValues, pInfo->clearValueCount);
-    s.write_u32(static_cast<uint32_t>(contents));
+    /* Secondary command buffers are inlined on the guest, so Host always executes inline */
+    s.write_u32(static_cast<uint32_t>(VK_SUBPASS_CONTENTS_INLINE));
 }
 
-VKAPI_ATTR void VKAPI_CALL vgpu_CmdNextSubpass(VkCommandBuffer cmd, VkSubpassContents contents) {
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdNextSubpass(VkCommandBuffer cmd, VkSubpassContents) {
     auto& s = from_handle<VgpuCommandBuffer>(cmd)->stream;
     s.write_u32(VGPU_VK_CMD_NEXT_SUBPASS);
-    s.write_u32(static_cast<uint32_t>(contents));
+    s.write_u32(static_cast<uint32_t>(VK_SUBPASS_CONTENTS_INLINE));
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdExecuteCommands(
+    VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer* pSecondaryCmds) {
+    auto& s = from_handle<VgpuCommandBuffer>(cmd)->stream;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!pSecondaryCmds[i]) continue;
+        auto* scb = from_handle<VgpuCommandBuffer>(pSecondaryCmds[i]);
+        if (!scb->stream.data().empty()) {
+            s.write_bytes(scb->stream.data().data(), scb->stream.size());
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL vgpu_CmdEndRenderPass(VkCommandBuffer cmd) {
@@ -1818,6 +1964,342 @@ VKAPI_ATTR void VKAPI_CALL vgpu_CmdPipelineBarrier(
         s.write_pod(ibs[i].subresourceRange);
     }
 }
+
+/* ============================================================================
+ * Additional Vulkan 1.0 / 1.1 / 1.2 Core Entrypoints (for ANGLE / Skia)
+ * ============================================================================ */
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateRenderPass2(
+    VkDevice device, const VkRenderPassCreateInfo2* pInfo, const VkAllocationCallbacks* pAlloc, VkRenderPass* pRP) {
+    std::vector<VkAttachmentDescription> atts(pInfo->attachmentCount);
+    for (uint32_t i = 0; i < pInfo->attachmentCount; ++i) {
+        const auto& a = pInfo->pAttachments[i];
+        atts[i] = {
+            a.flags, a.format, a.samples,
+            a.loadOp, a.storeOp, a.stencilLoadOp, a.stencilStoreOp,
+            a.initialLayout, a.finalLayout
+        };
+    }
+
+    struct SubpassStore {
+        std::vector<VkAttachmentReference> inputs, colors, resolves;
+        bool has_depth = false;
+        VkAttachmentReference depth{};
+    };
+    std::vector<SubpassStore> store(pInfo->subpassCount);
+    std::vector<VkSubpassDescription> sps(pInfo->subpassCount);
+    for (uint32_t i = 0; i < pInfo->subpassCount; ++i) {
+        const auto& sp = pInfo->pSubpasses[i];
+        auto& st = store[i];
+        st.inputs.resize(sp.inputAttachmentCount);
+        for (uint32_t j = 0; j < sp.inputAttachmentCount; ++j)
+            st.inputs[j] = { sp.pInputAttachments[j].attachment, sp.pInputAttachments[j].layout };
+        st.colors.resize(sp.colorAttachmentCount);
+        for (uint32_t j = 0; j < sp.colorAttachmentCount; ++j)
+            st.colors[j] = { sp.pColorAttachments[j].attachment, sp.pColorAttachments[j].layout };
+        if (sp.pResolveAttachments) {
+            st.resolves.resize(sp.colorAttachmentCount);
+            for (uint32_t j = 0; j < sp.colorAttachmentCount; ++j)
+                st.resolves[j] = { sp.pResolveAttachments[j].attachment, sp.pResolveAttachments[j].layout };
+        }
+        if (sp.pDepthStencilAttachment) {
+            st.has_depth = true;
+            st.depth = { sp.pDepthStencilAttachment->attachment, sp.pDepthStencilAttachment->layout };
+        }
+        sps[i] = {};
+        sps[i].flags = sp.flags;
+        sps[i].pipelineBindPoint = sp.pipelineBindPoint;
+        sps[i].inputAttachmentCount = sp.inputAttachmentCount;
+        sps[i].pInputAttachments = st.inputs.empty() ? nullptr : st.inputs.data();
+        sps[i].colorAttachmentCount = sp.colorAttachmentCount;
+        sps[i].pColorAttachments = st.colors.empty() ? nullptr : st.colors.data();
+        sps[i].pResolveAttachments = st.resolves.empty() ? nullptr : st.resolves.data();
+        sps[i].pDepthStencilAttachment = st.has_depth ? &st.depth : nullptr;
+        sps[i].preserveAttachmentCount = sp.preserveAttachmentCount;
+        sps[i].pPreserveAttachments = sp.pPreserveAttachments;
+    }
+
+    std::vector<VkSubpassDependency> deps(pInfo->dependencyCount);
+    for (uint32_t i = 0; i < pInfo->dependencyCount; ++i) {
+        const auto& d = pInfo->pDependencies[i];
+        deps[i] = {
+            d.srcSubpass, d.dstSubpass, d.srcStageMask, d.dstStageMask,
+            d.srcAccessMask, d.dstAccessMask, d.dependencyFlags
+        };
+    }
+
+    VkRenderPassCreateInfo rp1{};
+    rp1.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp1.flags = pInfo->flags;
+    rp1.attachmentCount = static_cast<uint32_t>(atts.size());
+    rp1.pAttachments = atts.data();
+    rp1.subpassCount = static_cast<uint32_t>(sps.size());
+    rp1.pSubpasses = sps.data();
+    rp1.dependencyCount = static_cast<uint32_t>(deps.size());
+    rp1.pDependencies = deps.data();
+    return vgpu_CreateRenderPass(device, &rp1, pAlloc, pRP);
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdBeginRenderPass2(
+    VkCommandBuffer cmd, const VkRenderPassBeginInfo* pRenderPassBegin, const VkSubpassBeginInfo* pSubpassBeginInfo) {
+    vgpu_CmdBeginRenderPass(cmd, pRenderPassBegin,
+                            pSubpassBeginInfo ? pSubpassBeginInfo->contents : VK_SUBPASS_CONTENTS_INLINE);
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdNextSubpass2(
+    VkCommandBuffer cmd, const VkSubpassBeginInfo* pSubpassBeginInfo, const VkSubpassEndInfo*) {
+    vgpu_CmdNextSubpass(cmd, pSubpassBeginInfo ? pSubpassBeginInfo->contents : VK_SUBPASS_CONTENTS_INLINE);
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdEndRenderPass2(VkCommandBuffer cmd, const VkSubpassEndInfo*) {
+    vgpu_CmdEndRenderPass(cmd);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_MergePipelineCaches(VkDevice, VkPipelineCache, uint32_t, const VkPipelineCache*) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_GetRenderAreaGranularity(VkDevice, VkRenderPass, VkExtent2D* pGranularity) {
+    if (pGranularity) *pGranularity = { 1, 1 };
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_GetDeviceMemoryCommitment(VkDevice, VkDeviceMemory, VkDeviceSize* pCommitted) {
+    if (pCommitted) *pCommitted = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_GetImageSparseMemoryRequirements(
+    VkDevice, VkImage, uint32_t* pCount, VkSparseImageMemoryRequirements*) {
+    if (pCount) *pCount = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_GetImageSparseMemoryRequirements2(
+    VkDevice, const VkImageSparseMemoryRequirementsInfo2*, uint32_t* pCount, VkSparseImageMemoryRequirements2*) {
+    if (pCount) *pCount = 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_QueueBindSparse(VkQueue, uint32_t, const VkBindSparseInfo*, VkFence) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateBufferView(
+    VkDevice, const VkBufferViewCreateInfo*, const VkAllocationCallbacks*, VkBufferView* pView) {
+    *pView = to_handle<VkBufferView>(new VgpuHandle{alloc_id()});
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_DestroyBufferView(VkDevice, VkBufferView view, const VkAllocationCallbacks*) {
+    if (view) delete from_handle<VgpuHandle>(view);
+}
+
+struct VgpuEvent {
+    uint64_t id = 0;
+    bool signaled = false;
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateEvent(
+    VkDevice, const VkEventCreateInfo*, const VkAllocationCallbacks*, VkEvent* pEvent) {
+    *pEvent = to_handle<VkEvent>(new VgpuEvent{alloc_id(), false});
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_DestroyEvent(VkDevice, VkEvent event, const VkAllocationCallbacks*) {
+    if (event) delete from_handle<VgpuEvent>(event);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_GetEventStatus(VkDevice, VkEvent event) {
+    return from_handle<VgpuEvent>(event)->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_SetEvent(VkDevice, VkEvent event) {
+    from_handle<VgpuEvent>(event)->signaled = true;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_ResetEvent(VkDevice, VkEvent event) {
+    from_handle<VgpuEvent>(event)->signaled = false;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdSetEvent(VkCommandBuffer, VkEvent, VkPipelineStageFlags) {}
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdResetEvent(VkCommandBuffer, VkEvent, VkPipelineStageFlags) {}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdWaitEvents(
+    VkCommandBuffer cmd, uint32_t, const VkEvent*,
+    VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
+    uint32_t mbCnt, const VkMemoryBarrier* mbs,
+    uint32_t bbCnt, const VkBufferMemoryBarrier* bbs,
+    uint32_t ibCnt, const VkImageMemoryBarrier* ibs) {
+    vgpu_CmdPipelineBarrier(cmd, srcStage, dstStage, 0, mbCnt, mbs, bbCnt, bbs, ibCnt, ibs);
+}
+
+struct VgpuQueryPool {
+    uint64_t id = 0;
+    VkQueryType type = VK_QUERY_TYPE_OCCLUSION;
+    uint32_t count = 0;
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateQueryPool(
+    VkDevice, const VkQueryPoolCreateInfo* pInfo, const VkAllocationCallbacks*, VkQueryPool* pPool) {
+    *pPool = to_handle<VkQueryPool>(new VgpuQueryPool{alloc_id(), pInfo->queryType, pInfo->queryCount});
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_DestroyQueryPool(VkDevice, VkQueryPool pool, const VkAllocationCallbacks*) {
+    if (pool) delete from_handle<VgpuQueryPool>(pool);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_GetQueryPoolResults(
+    VkDevice, VkQueryPool, uint32_t, uint32_t queryCount, size_t dataSize,
+    void* pData, VkDeviceSize stride, VkQueryResultFlags flags) {
+    if (pData && dataSize > 0) {
+        std::memset(pData, 0, dataSize);
+        if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+            bool is64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+            size_t elem = is64 ? 8 : 4;
+            size_t step = stride ? static_cast<size_t>(stride) : elem * 2;
+            auto* base = static_cast<uint8_t*>(pData);
+            for (uint32_t i = 0; i < queryCount; ++i) {
+                if (i * step + elem * 2 <= dataSize) {
+                    if (is64) { uint64_t avail = 1; std::memcpy(base + i * step + 8, &avail, 8); }
+                    else { uint32_t avail = 1; std::memcpy(base + i * step + 4, &avail, 4); }
+                }
+            }
+        }
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_ResetQueryPool(VkDevice, VkQueryPool, uint32_t, uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdBeginQuery(VkCommandBuffer, VkQueryPool, uint32_t, VkQueryControlFlags) {}
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdEndQuery(VkCommandBuffer, VkQueryPool, uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdResetQueryPool(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdWriteTimestamp(VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool, uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdCopyQueryPoolResults(
+    VkCommandBuffer, VkQueryPool, uint32_t, uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdSetDeviceMask(VkCommandBuffer, uint32_t) {}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdDispatchBase(
+    VkCommandBuffer cmd, uint32_t, uint32_t, uint32_t, uint32_t x, uint32_t y, uint32_t z) {
+    vgpu_CmdDispatch(cmd, x, y, z);
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_GetDeviceGroupPeerMemoryFeatures(
+    VkDevice, uint32_t, uint32_t, uint32_t, VkPeerMemoryFeatureFlags* pFeatures) {
+    if (pFeatures) *pFeatures = 0;
+}
+
+struct VgpuDescriptorUpdateTemplate {
+    uint64_t id = 0;
+    std::vector<VkDescriptorUpdateTemplateEntry> entries;
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateDescriptorUpdateTemplate(
+    VkDevice, const VkDescriptorUpdateTemplateCreateInfo* pInfo, const VkAllocationCallbacks*,
+    VkDescriptorUpdateTemplate* pTemplate) {
+    auto* t = new VgpuDescriptorUpdateTemplate();
+    t->id = alloc_id();
+    if (pInfo && pInfo->pDescriptorUpdateEntries && pInfo->descriptorUpdateEntryCount > 0) {
+        t->entries.assign(pInfo->pDescriptorUpdateEntries,
+                          pInfo->pDescriptorUpdateEntries + pInfo->descriptorUpdateEntryCount);
+    }
+    *pTemplate = to_handle<VkDescriptorUpdateTemplate>(t);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_DestroyDescriptorUpdateTemplate(
+    VkDevice, VkDescriptorUpdateTemplate tmpl, const VkAllocationCallbacks*) {
+    if (tmpl) delete from_handle<VgpuDescriptorUpdateTemplate>(tmpl);
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_UpdateDescriptorSetWithTemplate(
+    VkDevice device, VkDescriptorSet dstSet, VkDescriptorUpdateTemplate tmpl, const void* pData) {
+    if (!tmpl || !pData) return;
+    auto* t = from_handle<VgpuDescriptorUpdateTemplate>(tmpl);
+    const auto* base = static_cast<const uint8_t*>(pData);
+    std::vector<VkWriteDescriptorSet> writes;
+    std::vector<std::vector<VkDescriptorImageInfo>> imgs(t->entries.size());
+    std::vector<std::vector<VkDescriptorBufferInfo>> bufs(t->entries.size());
+    for (size_t i = 0; i < t->entries.size(); ++i) {
+        const auto& e = t->entries[i];
+        VkWriteDescriptorSet wr{};
+        wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr.dstSet = dstSet;
+        wr.dstBinding = e.dstBinding;
+        wr.dstArrayElement = e.dstArrayElement;
+        wr.descriptorCount = e.descriptorCount;
+        wr.descriptorType = e.descriptorType;
+        if (e.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            e.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            e.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            e.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+            e.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+            imgs[i].resize(e.descriptorCount);
+            for (uint32_t j = 0; j < e.descriptorCount; ++j) {
+                std::memcpy(&imgs[i][j], base + e.offset + j * e.stride, sizeof(VkDescriptorImageInfo));
+            }
+            wr.pImageInfo = imgs[i].data();
+            writes.push_back(wr);
+        } else if (e.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                   e.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                   e.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                   e.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+            bufs[i].resize(e.descriptorCount);
+            for (uint32_t j = 0; j < e.descriptorCount; ++j) {
+                std::memcpy(&bufs[i][j], base + e.offset + j * e.stride, sizeof(VkDescriptorBufferInfo));
+            }
+            wr.pBufferInfo = bufs[i].data();
+            writes.push_back(wr);
+        }
+    }
+    if (!writes.empty()) {
+        vgpu_UpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateSamplerYcbcrConversion(
+    VkDevice, const VkSamplerYcbcrConversionCreateInfo*, const VkAllocationCallbacks*,
+    VkSamplerYcbcrConversion* pConv) {
+    *pConv = to_handle<VkSamplerYcbcrConversion>(new VgpuHandle{alloc_id()});
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_DestroySamplerYcbcrConversion(
+    VkDevice, VkSamplerYcbcrConversion conv, const VkAllocationCallbacks*) {
+    if (conv) delete from_handle<VgpuHandle>(conv);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_GetSemaphoreCounterValue(VkDevice, VkSemaphore, uint64_t* pValue) {
+    if (pValue) *pValue = 0;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo*, uint64_t) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vgpu_SignalSemaphore(VkDevice, const VkSemaphoreSignalInfo*) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL vgpu_GetBufferDeviceAddress(VkDevice, const VkBufferDeviceAddressInfo*) {
+    return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL vgpu_GetBufferOpaqueCaptureAddress(VkDevice, const VkBufferDeviceAddressInfo*) {
+    return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL vgpu_GetDeviceMemoryOpaqueCaptureAddress(
+    VkDevice, const VkDeviceMemoryOpaqueCaptureAddressInfo*) {
+    return 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdDrawIndirectCount(
+    VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t) {}
+
+VKAPI_ATTR void VKAPI_CALL vgpu_CmdDrawIndexedIndirectCount(
+    VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t, uint32_t) {}
 
 VKAPI_ATTR VkResult VKAPI_CALL vgpu_QueueSubmit(
     VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
@@ -2177,6 +2659,7 @@ static const ProcEntry kProcTable[] = {
     VK_ENTRY(CreateDevice),
     VK_ENTRY(DestroyDevice),
     VK_ENTRY(GetDeviceQueue),
+    VK_ENTRY(GetDeviceQueue2),
     VK_ENTRY(DeviceWaitIdle),
     VK_ENTRY(QueueWaitIdle),
     VK_ENTRY(QueueSubmit),
@@ -2217,6 +2700,8 @@ static const ProcEntry kProcTable[] = {
     VK_ENTRY(DestroyFramebuffer),
     VK_ENTRY(CreateDescriptorSetLayout),
     VK_ENTRY(DestroyDescriptorSetLayout),
+    VK_ENTRY(GetDescriptorSetLayoutSupport),
+    { "vkGetDescriptorSetLayoutSupportKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_GetDescriptorSetLayoutSupport) },
     VK_ENTRY(CreateDescriptorPool),
     VK_ENTRY(DestroyDescriptorPool),
     VK_ENTRY(ResetDescriptorPool),
@@ -2243,6 +2728,8 @@ static const ProcEntry kProcTable[] = {
     VK_ENTRY(CreateCommandPool),
     VK_ENTRY(DestroyCommandPool),
     VK_ENTRY(ResetCommandPool),
+    VK_ENTRY(TrimCommandPool),
+    { "vkTrimCommandPoolKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_TrimCommandPool) },
     VK_ENTRY(AllocateCommandBuffers),
     VK_ENTRY(FreeCommandBuffers),
     VK_ENTRY(ResetCommandBuffer),
@@ -2252,6 +2739,7 @@ static const ProcEntry kProcTable[] = {
     VK_ENTRY(CmdBeginRenderPass),
     VK_ENTRY(CmdNextSubpass),
     VK_ENTRY(CmdEndRenderPass),
+    VK_ENTRY(CmdExecuteCommands),
     VK_ENTRY(CmdBindPipeline),
     VK_ENTRY(CmdSetViewport),
     VK_ENTRY(CmdSetScissor),
@@ -2285,6 +2773,74 @@ static const ProcEntry kProcTable[] = {
     VK_ENTRY(CmdClearAttachments),
     VK_ENTRY(CmdPipelineBarrier),
 
+    VK_ENTRY(CreateRenderPass2),
+    { "vkCreateRenderPass2KHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CreateRenderPass2) },
+    VK_ENTRY(CmdBeginRenderPass2),
+    { "vkCmdBeginRenderPass2KHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CmdBeginRenderPass2) },
+    VK_ENTRY(CmdNextSubpass2),
+    { "vkCmdNextSubpass2KHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CmdNextSubpass2) },
+    VK_ENTRY(CmdEndRenderPass2),
+    { "vkCmdEndRenderPass2KHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CmdEndRenderPass2) },
+    VK_ENTRY(MergePipelineCaches),
+    VK_ENTRY(GetRenderAreaGranularity),
+    VK_ENTRY(GetDeviceMemoryCommitment),
+    VK_ENTRY(GetImageSparseMemoryRequirements),
+    VK_ENTRY(GetImageSparseMemoryRequirements2),
+    { "vkGetImageSparseMemoryRequirements2KHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_GetImageSparseMemoryRequirements2) },
+    VK_ENTRY(QueueBindSparse),
+    VK_ENTRY(CreateBufferView),
+    VK_ENTRY(DestroyBufferView),
+    VK_ENTRY(CreateEvent),
+    VK_ENTRY(DestroyEvent),
+    VK_ENTRY(GetEventStatus),
+    VK_ENTRY(SetEvent),
+    VK_ENTRY(ResetEvent),
+    VK_ENTRY(CmdSetEvent),
+    VK_ENTRY(CmdResetEvent),
+    VK_ENTRY(CmdWaitEvents),
+    VK_ENTRY(CreateQueryPool),
+    VK_ENTRY(DestroyQueryPool),
+    VK_ENTRY(GetQueryPoolResults),
+    VK_ENTRY(ResetQueryPool),
+    { "vkResetQueryPoolEXT", reinterpret_cast<PFN_vkVoidFunction>(vgpu_ResetQueryPool) },
+    VK_ENTRY(CmdBeginQuery),
+    VK_ENTRY(CmdEndQuery),
+    VK_ENTRY(CmdResetQueryPool),
+    VK_ENTRY(CmdWriteTimestamp),
+    VK_ENTRY(CmdCopyQueryPoolResults),
+    VK_ENTRY(CmdSetDeviceMask),
+    { "vkCmdSetDeviceMaskKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CmdSetDeviceMask) },
+    VK_ENTRY(CmdDispatchBase),
+    { "vkCmdDispatchBaseKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CmdDispatchBase) },
+    VK_ENTRY(GetDeviceGroupPeerMemoryFeatures),
+    { "vkGetDeviceGroupPeerMemoryFeaturesKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_GetDeviceGroupPeerMemoryFeatures) },
+    VK_ENTRY(CreateDescriptorUpdateTemplate),
+    { "vkCreateDescriptorUpdateTemplateKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CreateDescriptorUpdateTemplate) },
+    VK_ENTRY(DestroyDescriptorUpdateTemplate),
+    { "vkDestroyDescriptorUpdateTemplateKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_DestroyDescriptorUpdateTemplate) },
+    VK_ENTRY(UpdateDescriptorSetWithTemplate),
+    { "vkUpdateDescriptorSetWithTemplateKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_UpdateDescriptorSetWithTemplate) },
+    VK_ENTRY(CreateSamplerYcbcrConversion),
+    { "vkCreateSamplerYcbcrConversionKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CreateSamplerYcbcrConversion) },
+    VK_ENTRY(DestroySamplerYcbcrConversion),
+    { "vkDestroySamplerYcbcrConversionKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_DestroySamplerYcbcrConversion) },
+    VK_ENTRY(GetSemaphoreCounterValue),
+    { "vkGetSemaphoreCounterValueKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_GetSemaphoreCounterValue) },
+    VK_ENTRY(WaitSemaphores),
+    { "vkWaitSemaphoresKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_WaitSemaphores) },
+    VK_ENTRY(SignalSemaphore),
+    { "vkSignalSemaphoreKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_SignalSemaphore) },
+    VK_ENTRY(GetBufferDeviceAddress),
+    { "vkGetBufferDeviceAddressKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_GetBufferDeviceAddress) },
+    VK_ENTRY(GetBufferOpaqueCaptureAddress),
+    { "vkGetBufferOpaqueCaptureAddressKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_GetBufferOpaqueCaptureAddress) },
+    VK_ENTRY(GetDeviceMemoryOpaqueCaptureAddress),
+    { "vkGetDeviceMemoryOpaqueCaptureAddressKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_GetDeviceMemoryOpaqueCaptureAddress) },
+    VK_ENTRY(CmdDrawIndirectCount),
+    { "vkCmdDrawIndirectCountKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CmdDrawIndirectCount) },
+    VK_ENTRY(CmdDrawIndexedIndirectCount),
+    { "vkCmdDrawIndexedIndirectCountKHR", reinterpret_cast<PFN_vkVoidFunction>(vgpu_CmdDrawIndexedIndirectCount) },
+
     VK_ENTRY(CreateWaylandSurfaceKHR),
     VK_ENTRY(DestroySurfaceKHR),
     VK_ENTRY(GetPhysicalDeviceWaylandPresentationSupportKHR),
@@ -2304,6 +2860,10 @@ static PFN_vkVoidFunction lookup_proc(const char* pName) {
     if (!pName) return nullptr;
     for (const auto& e : kProcTable) {
         if (std::strcmp(e.name, pName) == 0) return e.fn;
+    }
+    static bool debug = (std::getenv("VGPU_ICD_DEBUG") != nullptr);
+    if (debug) {
+        std::cerr << "[vgpu-icd] missing proc: " << pName << "\n";
     }
     return nullptr;
 }
