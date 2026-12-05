@@ -92,6 +92,16 @@ struct ShmPool {
     }
 };
 
+struct PixelRect {
+    int32_t x0, y0, x1, y1;
+};
+
+struct CommitDamageRecord {
+    uint64_t gen = 0;
+    bool full = false;
+    std::vector<PixelRect> rects;
+};
+
 struct ShmBuffer {
     std::shared_ptr<ShmPool> pool;
     int32_t offset = 0;
@@ -99,7 +109,8 @@ struct ShmBuffer {
     int32_t height = 0;
     int32_t stride = 0;
     uint32_t format = 0;
-    bool synced_once = false;
+    uint32_t synced_surface_id = 0;
+    uint64_t synced_gen = 0;
 };
 
 struct SurfaceState {
@@ -107,7 +118,14 @@ struct SurfaceState {
     bool has_pending_attach = false;
     uint32_t current_buffer_id = 0;
     int32_t buffer_scale = 1;
+    int32_t last_buf_w = 0;
+    int32_t last_buf_h = 0;
+    uint64_t commit_gen = 0;
     std::vector<DamageRect> pending_damage;
+    std::deque<CommitDamageRecord> damage_history;
+    /* Keep the two most recently committed SHM pools alive while Host Metal presents them */
+    std::shared_ptr<ShmPool> active_pool;
+    std::shared_ptr<ShmPool> prev_pool;
 };
 
 struct OobEntry {
@@ -424,7 +442,29 @@ public:
     }
 
 private:
-    static void sync_shm_buffer(ShmBuffer& buf, const std::vector<DamageRect>& damage, int32_t buffer_scale) {
+    static void copy_pixel_rect(const ShmBuffer& buf, const uint8_t* src_base, uint8_t* dst_base,
+                                const PixelRect& pr, int32_t bpp) {
+        int32_t x0 = std::clamp(pr.x0, 0, buf.width);
+        int32_t y0 = std::clamp(pr.y0, 0, buf.height);
+        int32_t x1 = std::clamp(pr.x1, 0, buf.width);
+        int32_t y1 = std::clamp(pr.y1, 0, buf.height);
+        if (x1 <= x0 || y1 <= y0) return;
+
+        if (x0 == 0 && x1 == buf.width) {
+            size_t off = static_cast<size_t>(y0) * static_cast<size_t>(buf.stride);
+            size_t len = static_cast<size_t>(y1 - y0) * static_cast<size_t>(buf.stride);
+            std::memcpy(dst_base + off, src_base + off, len);
+        } else {
+            size_t row_off = static_cast<size_t>(x0) * static_cast<size_t>(bpp);
+            size_t row_len = static_cast<size_t>(x1 - x0) * static_cast<size_t>(bpp);
+            for (int32_t y = y0; y < y1; ++y) {
+                size_t line = static_cast<size_t>(y) * static_cast<size_t>(buf.stride) + row_off;
+                std::memcpy(dst_base + line, src_base + line, row_len);
+            }
+        }
+    }
+
+    static void sync_shm_buffer(uint32_t surf_id, SurfaceState& surf, ShmBuffer& buf) {
         if (!buf.pool || !buf.pool->client_map || !buf.pool->slot.mapped) return;
         if (buf.width <= 0 || buf.height <= 0 || buf.stride <= 0 || buf.offset < 0) return;
 
@@ -437,38 +477,94 @@ private:
         const uint8_t* src_base = buf.pool->client_map + buf.offset;
         uint8_t* dst_base = buf.pool->slot.mapped + buf.offset;
 
-        if (!buf.synced_once || damage.empty()) {
-            std::memcpy(dst_base, src_base,
-                        static_cast<size_t>(buf.stride) * static_cast<size_t>(buf.height));
-            buf.synced_once = true;
-        } else {
-            int32_t bpp = buf.stride / std::max(1, buf.width);
-            if (bpp <= 0) bpp = 4;
-            int64_t sc = std::max<int64_t>(1, buffer_scale);
-            for (const auto& r : damage) {
+        /* Convert pending damage into clamped buffer-pixel rects */
+        int64_t sc = std::max<int64_t>(1, surf.buffer_scale);
+        std::vector<PixelRect> cur_rects;
+        bool cur_full = surf.pending_damage.empty();
+        if (!cur_full) {
+            cur_rects.reserve(surf.pending_damage.size());
+            for (const auto& r : surf.pending_damage) {
                 int64_t rx0 = r.buffer_coords ? int64_t(r.x) : int64_t(r.x) * sc;
                 int64_t ry0 = r.buffer_coords ? int64_t(r.y) : int64_t(r.y) * sc;
                 int64_t rw  = r.buffer_coords ? int64_t(r.w) : int64_t(r.w) * sc;
                 int64_t rh  = r.buffer_coords ? int64_t(r.h) : int64_t(r.h) * sc;
-                int64_t x0 = std::clamp<int64_t>(rx0, 0, buf.width);
-                int64_t y0 = std::clamp<int64_t>(ry0, 0, buf.height);
-                int64_t x1 = std::clamp<int64_t>(rx0 + rw, 0, buf.width);
-                int64_t y1 = std::clamp<int64_t>(ry0 + rh, 0, buf.height);
+                int32_t x0 = static_cast<int32_t>(std::clamp<int64_t>(rx0, 0, buf.width));
+                int32_t y0 = static_cast<int32_t>(std::clamp<int64_t>(ry0, 0, buf.height));
+                int32_t x1 = static_cast<int32_t>(std::clamp<int64_t>(rx0 + rw, 0, buf.width));
+                int32_t y1 = static_cast<int32_t>(std::clamp<int64_t>(ry0 + rh, 0, buf.height));
                 if (x1 <= x0 || y1 <= y0) continue;
+                if (x0 == 0 && y0 == 0 && x1 == buf.width && y1 == buf.height) {
+                    cur_full = true;
+                    break;
+                }
+                cur_rects.push_back({x0, y0, x1, y1});
+            }
+        }
 
-                if (x0 == 0 && x1 == buf.width) {
-                    size_t off = static_cast<size_t>(y0) * static_cast<size_t>(buf.stride);
-                    size_t len = static_cast<size_t>(y1 - y0) * static_cast<size_t>(buf.stride);
-                    std::memcpy(dst_base + off, src_base + off, len);
+        uint64_t next_gen = surf.commit_gen + 1;
+        bool size_changed = (surf.last_buf_w != buf.width || surf.last_buf_h != buf.height);
+        if (size_changed) {
+            surf.damage_history.clear();
+            surf.last_buf_w = buf.width;
+            surf.last_buf_h = buf.height;
+        }
+
+        /* Wayland wl_surface.damage is relative to the surface's previous commit, NOT this
+         * specific wl_buffer's previous contents. For double/triple-buffered SHM clients
+         * (like Chromium), we must copy the union of all damage rects committed to this
+         * surface since this wl_buffer was last synced (buf.synced_gen, next_gen]. */
+        bool need_full = cur_full || size_changed ||
+                         buf.synced_gen == 0 || buf.synced_surface_id != surf_id;
+
+        std::vector<PixelRect> to_copy;
+        if (!need_full) {
+            if (buf.synced_gen < surf.commit_gen) {
+                if (surf.damage_history.empty() ||
+                    surf.damage_history.front().gen > buf.synced_gen + 1) {
+                    need_full = true;
                 } else {
-                    size_t row_off = static_cast<size_t>(x0) * static_cast<size_t>(bpp);
-                    size_t row_len = static_cast<size_t>(x1 - x0) * static_cast<size_t>(bpp);
-                    for (int64_t y = y0; y < y1; ++y) {
-                        size_t line = static_cast<size_t>(y) * static_cast<size_t>(buf.stride) + row_off;
-                        std::memcpy(dst_base + line, src_base + line, row_len);
+                    for (const auto& rec : surf.damage_history) {
+                        if (rec.gen <= buf.synced_gen) continue;
+                        if (rec.full) {
+                            need_full = true;
+                            break;
+                        }
+                        to_copy.insert(to_copy.end(), rec.rects.begin(), rec.rects.end());
                     }
                 }
             }
+            if (!need_full) {
+                to_copy.insert(to_copy.end(), cur_rects.begin(), cur_rects.end());
+            }
+        }
+
+        if (need_full) {
+            std::memcpy(dst_base, src_base,
+                        static_cast<size_t>(buf.stride) * static_cast<size_t>(buf.height));
+        } else if (!to_copy.empty()) {
+            int32_t bpp = buf.stride / std::max(1, buf.width);
+            if (bpp <= 0) bpp = 4;
+            for (const auto& pr : to_copy) {
+                copy_pixel_rect(buf, src_base, dst_base, pr, bpp);
+            }
+        }
+
+        buf.synced_surface_id = surf_id;
+        buf.synced_gen = next_gen;
+        surf.commit_gen = next_gen;
+
+        CommitDamageRecord rec{};
+        rec.gen = next_gen;
+        rec.full = cur_full || size_changed;
+        if (!rec.full) rec.rects = std::move(cur_rects);
+        surf.damage_history.push_back(std::move(rec));
+        while (surf.damage_history.size() > 16) {
+            surf.damage_history.pop_front();
+        }
+
+        if (surf.active_pool != buf.pool) {
+            surf.prev_pool = surf.active_pool;
+            surf.active_pool = buf.pool;
         }
 
         /* Release barrier ensures ivshmem pixel writes are visible to Host before commit */
@@ -800,16 +896,19 @@ private:
                     int32_t sc = read_i32(args);
                     if (sc > 0) surf.buffer_scale = sc;
                 } else if (opcode == 6) { // commit()
+                    bool did_attach = surf.has_pending_attach;
                     if (surf.has_pending_attach) {
                         surf.current_buffer_id = surf.pending_buffer_id;
                         surf.has_pending_attach = false;
                     }
-                    if (auto bit = c.shm_buffers.find(surf.current_buffer_id);
-                        bit != c.shm_buffers.end()) {
-                        sync_shm_buffer(bit->second, surf.pending_damage, surf.buffer_scale);
-                    } else if (c.dmabuf_buffers.count(surf.current_buffer_id) > 0) {
-                        if (!flush_batch()) return false;
-                        flush_gpu_doorbell_if_needed();
+                    if (did_attach || !surf.pending_damage.empty()) {
+                        if (auto bit = c.shm_buffers.find(surf.current_buffer_id);
+                            bit != c.shm_buffers.end()) {
+                            sync_shm_buffer(obj_id, surf, bit->second);
+                        } else if (c.dmabuf_buffers.count(surf.current_buffer_id) > 0) {
+                            if (!flush_batch()) return false;
+                            flush_gpu_doorbell_if_needed();
+                        }
                     }
                     surf.pending_damage.clear();
                     flush_after = true;

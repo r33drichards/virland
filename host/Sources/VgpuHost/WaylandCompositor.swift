@@ -148,6 +148,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
         let id: UInt32
         var pendingBuffer: BufferObj?
         var hasPendingAttach = false
+        var hasPendingDamage = false
         var currentBuffer: BufferObj?
         var pendingFrameCallbacks: [UInt32] = []
         var bufferScale: Int = 1
@@ -1006,6 +1007,9 @@ final class WaylandCompositor: CompositorWindowDelegate {
             }
             surf.hasPendingAttach = true
 
+        case 2, 9: // damage(x, y, w, h) / damage_buffer(x, y, w, h)
+            surf.hasPendingDamage = true
+
         case 3: // frame(new_id callback)
             guard let cbId = r.readU32() else { return }
             surf.pendingFrameCallbacks.append(cbId)
@@ -1024,6 +1028,9 @@ final class WaylandCompositor: CompositorWindowDelegate {
     }
 
     private func commitSurface(ctx: ClientContext, surf: SurfaceObj) {
+        let didAttach = surf.hasPendingAttach
+        let didDamage = surf.hasPendingDamage
+        surf.hasPendingDamage = false
         if surf.hasPendingAttach {
             surf.currentBuffer = surf.pendingBuffer
             surf.hasPendingAttach = false
@@ -1074,7 +1081,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
         let frameCallbacks = surf.pendingFrameCallbacks
         surf.pendingFrameCallbacks.removeAll()
 
-        guard let buf = surf.currentBuffer else {
+        guard let buf = surf.currentBuffer, (didAttach || didDamage) else {
             fireFrameCallbacks(ctxId: ctx.id, callbacks: frameCallbacks)
             return
         }
@@ -1170,7 +1177,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 var out = Data()
-                if let buf = buf, !buf.destroyed {
+                if didAttach, let buf = buf, !buf.destroyed {
                     out.append(WlWriter.encodeMessage(objectId: buf.id, opcode: 0))
                 }
                 let ts = self.timestampMs()
