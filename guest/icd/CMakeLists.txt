@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(vulkan_vgpu LANGUAGES C CXX)
+project(vulkan_virland LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,31 +28,31 @@ add_custom_command(
     DEPENDS "${DMABUF_XML}"
 )
 
-add_library(vulkan_vgpu SHARED
+add_library(vulkan_virland SHARED
     icd.cpp
     "${GEN_DIR}/linux-dmabuf-unstable-v1-protocol.c"
     "${GEN_DIR}/linux-dmabuf-unstable-v1-client-protocol.h"
 )
 
-target_include_directories(vulkan_vgpu PRIVATE
+target_include_directories(vulkan_virland PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common"
     "${GEN_DIR}"
     ${WAYLAND_CLIENT_INCLUDE_DIRS}
 )
 
-target_link_libraries(vulkan_vgpu PRIVATE
+target_link_libraries(vulkan_virland PRIVATE
     ${WAYLAND_CLIENT_LIBRARIES}
     Threads::Threads
 )
 
-target_compile_options(vulkan_vgpu PRIVATE
+target_compile_options(vulkan_virland PRIVATE
     -Wall -Wextra -Wno-unused-parameter -O2 -fvisibility=hidden
 )
 
-set(VGPU_ICD_LIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/libvulkan_vgpu.so")
+set(VGPU_ICD_LIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/libvulkan_virland.so")
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/vgpu_icd.json.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/vgpu_icd.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/virland_icd.json.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/virland_icd.json"
     @ONLY
 )

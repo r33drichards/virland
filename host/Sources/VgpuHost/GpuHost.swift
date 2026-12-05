@@ -186,7 +186,7 @@ final class GpuHost {
         guard let gpuQ = device.makeCommandQueue(),
               let presQ = device.makeCommandQueue(),
               let evt = device.makeSharedEvent() else {
-            throw NSError(domain: "VgpuHost", code: -2,
+            throw NSError(domain: "virland", code: -2,
                           userInfo: [NSLocalizedDescriptionKey: "Failed to create Metal queues/event"])
         }
         self.gpuCommandQueue = gpuQ

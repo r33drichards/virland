@@ -1,17 +1,17 @@
 # Patched QEMU for the virgl GL path
 
 Guest GL clients (Mesa virgl) render into virtio-gpu resources inside QEMU.
-To show them in rootless windows, VgpuHost asks QEMU to copy a resource into
+To show them in rootless windows, virland-host asks QEMU to copy a resource into
 an IOSurface and gets its id back. That request socket is the only change to
 UTM's QEMU; it lives here as a patch, applied on top of UTM's own QEMU patch
 and built against the libraries of the installed UTM.app. The whole chain
-(guest proxy → VgpuHost → this export) is described in
+(guest proxy → virland-host → this export) is described in
 [`docs/virgl_gl_path.md`](../docs/virgl_gl_path.md).
 
 ```
 guest client (Mesa virgl)  ──dma-buf──▶  guest proxy: PRIME import → res_id
                                                      │ (forwarded with the commit)
-VgpuHost ──unix socket: EXPORT res_id──▶ QEMU virtio-gpu-gl
+virland-host ──unix socket: EXPORT res_id──▶ QEMU virtio-gpu-gl
          ◀── IOSurface id ──────────────  ANGLE draws the resource's texture into an IOSurface pbuffer
 ```
 
@@ -79,13 +79,13 @@ macOS 27 SDK; the GL path does not use PVG.
 ## Run
 
 ```bash
-VM="/path/to/Ubuntu.utm" RUN_DIR=/tmp/vgx EXPORT_SOCK=/tmp/vgx/export.sock VGPU_DIR=/tmp/vgpu qemu/run-vm.sh
+qemu/run-vm.sh /path/to/Ubuntu.utm      # or scripts/start-vm.sh
 ```
 
-`VGPU_DIR` attaches vgpu-wayland's devices (nvdimm shared memory and the
-`org.vgpu.ctrl.0` port, as in [`docs/utm_setup.md`](../docs/utm_setup.md));
-VgpuHost then connects with `--connect-unix $VGPU_DIR/vgpu_ctrl.sock --shm
-$VGPU_DIR/vgpu_shm.bin --virgl-export $EXPORT_SOCK`.
+It attaches virland's devices (nvdimm shared memory and the `org.vgpu.ctrl.0`
+port) and the export socket, all under `/tmp/virland` (`VIRLAND_DIR`), where
+`scripts/start-host.sh` finds them; see the header of `run-vm.sh` for the
+other settings.
 
 QEMU runs with UTM.app's frameworks (`DYLD_FRAMEWORK_PATH`) and ANGLE on
 Metal, as UTM does (`ANGLE_DEFAULT_PLATFORM=metal`; unset, ANGLE uses its
@@ -95,10 +95,10 @@ The VM must not be running in UTM at the same time (same disk image).
 
 ## Test
 
-End to end, without VgpuHost (needs SSH to the guest with passwordless sudo):
+End to end, without virland-host (needs SSH to the guest with passwordless sudo):
 
 ```bash
-SSH="ssh -p 2222 user@127.0.0.1" EXPORT_SOCK=/tmp/vgx/export.sock qemu/tests/test-export.sh [png_dir]
+SSH="ssh -p 2222 user@127.0.0.1" EXPORT_SOCK=/tmp/virland/export.sock qemu/tests/test-export.sh [png_dir]
 ```
 
 or by hand (the guest needs read access to `/dev/dri/renderD128`):
@@ -108,11 +108,11 @@ or by hand (the guest needs read access to `/dev/dri/renderD128`):
 gcc -O2 -Wall vgx-guest.c -o vgx-guest -lEGL -lGLESv2 -l:libgbm.so.1
 sudo ./vgx-guest            # prints: RES <res_id> 1280 800 0   (-s: GBM_BO_USE_SCANOUT)
 # host
-qemu/build/out/vgx-client /tmp/vgx/export.sock <res_id> -n 200 -o out.png
+qemu/build/out/vgx-client /tmp/virland/export.sock <res_id> -n 200 -o out.png
 ```
 
 The `scanout` case fails with ANGLE on Metal (see below); the others must pass.
-With VgpuHost, use `guest/tests/virgl_fresh` (see `docs/virgl_gl_path.md`).
+With virland-host, use `guest/tests/virgl_fresh` (see `docs/virgl_gl_path.md`).
 
 ## How the copy works
 
@@ -157,7 +157,7 @@ sha256 to the tested list in `build.sh`.
 - With ANGLE on Metal, resources allocated with `VIRGL_BIND_SCANOUT` (native
   `MTLTexture`s in UTM's virglrenderer) export as black. Wayland clients don't
   allocate scanout buffers unless the compositor's dma-buf feedback asks for
-  them, and VgpuHost's does not.
+  them, and virland-host's does not.
 - IOSurfaces are global (`kIOSurfaceIsGlobal` + `IOSurfaceLookup`, deprecated):
   any local process can look them up. Passing `IOSurfaceCreateMachPort` over
   XPC would fix that.

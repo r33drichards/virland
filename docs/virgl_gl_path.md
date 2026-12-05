@@ -2,7 +2,7 @@
 
 Guest OpenGL / GLES clients can render on the host GPU with Mesa's **virgl**
 driver (virtio-gpu-gl in QEMU), while their windows are still composited
-rootless by VgpuHost. This needs QEMU with the patch in [`qemu/`](../qemu/README.md),
+rootless by virland-host. This needs QEMU with the patch in [`qemu/`](../qemu/README.md),
 which can copy a virgl resource into an IOSurface on request; `qemu/build.sh`
 builds it on top of the installed UTM.app.
 
@@ -11,7 +11,7 @@ GL client ─ Mesa virgl ─▶ virtio-gpu resource (rendered by QEMU/virglrende
     │ wl_buffer (dma-buf)
 proxy: PRIME import on the virtio-gpu node → res_id (once per buffer)
     │ OOB dmabuf ref, flags = VGPU_DMABUF_REF_VIRGL
-VgpuHost: on commit, EXPORT res_id ─unix socket─▶ QEMU drains its virtio-gpu
+virland-host: on commit, EXPORT res_id ─unix socket─▶ QEMU drains its virtio-gpu
           queue, copies into an IOSurface, replies when the copy is done
           sample the IOSurface as an MTLTexture ─▶ window's CAMetalLayer
 ```
@@ -23,7 +23,7 @@ Nobody waits for the GPU on a thread that serves anything else:
   copying, so the copy is ordered after the rendering on the host GPU;
 - **QEMU** fences the copy with an `MTLSharedEvent` and replies from its
   listener; its main loop spends ~0.1 ms per export;
-- **VgpuHost** writes the request and returns; the reply (in request order)
+- **virland-host** writes the request and returns; the reply (in request order)
   arrives on the main queue, and the present, which can wait in
   `-[CAMetalLayer nextDrawable]`, runs on the window's own serial queue,
   except during live resize (`presentsWithTransaction`), where it must stay
@@ -31,7 +31,7 @@ Nobody waits for the GPU on a thread that serves anything else:
 
 ## How a client ends up on virgl
 
-With `--virgl-export`, VgpuHost advertises `zwp_linux_dmabuf_v1` **v4** and
+With `--virgl-export`, virland-host advertises `zwp_linux_dmabuf_v1` **v4** and
 answers `get_default_feedback` / `get_surface_feedback` with one tranche
 (XRGB/ARGB/XBGR/ABGR8888, LINEAR or implicit modifier). The device ids it
 sends are placeholders: the proxy rewrites `main_device` and
@@ -49,7 +49,7 @@ becomes `renderD129`. Anything that named `vgpu_drm` by number must use its
 stable path instead, e.g. Chromium on ANGLE-Vulkan through the guest ICD:
 
 ```bash
-VK_ICD_FILENAMES=~/vgpu-wayland/guest/icd/build/vgpu_icd.json chromium \
+VK_ICD_FILENAMES=~/virland/guest/icd/build/virland_icd.json chromium \
     --ozone-platform=wayland --use-angle=vulkan \
     --enable-features=VulkanFromANGLE,DefaultANGLEVulkan \
     --render-node-override=/dev/dri/by-path/platform-vgpu_drm_nvdimm-render
@@ -61,24 +61,12 @@ ANGLE-Metal virglrenderer) reports `GL_MAX_SAMPLES` = 1, below ES 3.0's 4.
 
 ## Running
 
-QEMU must be the patched build with `iosurface-export` set and the usual vgpu
-devices (nvdimm + `org.vgpu.ctrl.0`):
-
-```bash
-qemu/build.sh
-VM=/path/to/vm.utm RUN_DIR=/tmp/vgx EXPORT_SOCK=/tmp/vgx/export.sock VGPU_DIR=/tmp/vgpu qemu/run-vm.sh
-```
-
-Host:
-
-```bash
-host/.build/release/VgpuHost --shm /tmp/vgpu/vgpu_shm.bin \
-    --connect-unix /tmp/vgpu/vgpu_ctrl.sock --virgl-export /tmp/vgx/export.sock
-```
-
-Guest: start the proxy as usual (`scripts/run_guest.sh`). It logs
-`[virgl] virtio-gpu render node at ...` when it found the node. Then for
-example `WAYLAND_DISPLAY=wayland-vgpu es2gears_wayland`, or
+The standard setup in the [README](../README.md) is all it takes: the VM runs
+on the patched QEMU (`scripts/start-vm.sh`, which sets `iosurface-export` to
+`/tmp/virland/export.sock`) and `scripts/start-host.sh` passes that socket to
+`virland-host --virgl-export`. In the guest, `virland-proxy` logs
+`[virgl] virtio-gpu render node at ...` when it finds the node. Then, after
+`source scripts/guest-env.sh`, for example `es2gears_wayland` or
 `GSK_RENDERER=gl gtk4-widget-factory`.
 
 QEMU must run ANGLE on Metal, as UTM does (`ANGLE_DEFAULT_PLATFORM=metal`,
@@ -95,7 +83,7 @@ blocking `glFinish`.
 | vkcube (guest ICD) | — | unchanged (binds dmabuf v3) |
 
 QEMU main loop: ≈0.08–0.14 ms per export (was ≈0.95 ms in `glFinish`).
-VgpuHost main thread: ≈97% idle under a 120 FPS GL client; with presents on
+virland-host main thread: ≈97% idle under a 120 FPS GL client; with presents on
 the main thread (`VGPU_PRESENT_ON_MAIN=1`) it spent ≈60% of its time
 blocked in `nextDrawable` and export round trips averaged 5.6 ms instead of
 1.9 ms, at the same frame rate.
@@ -103,7 +91,7 @@ blocked in `nextDrawable` and export round trips averaged 5.6 ms instead of
 ### Freshness test
 
 `guest/tests/virgl_fresh` renders heavy frames and writes the frame number
-last, into the top-left pixel; `VgpuHost` with `VGPU_VIRGL_PROBE=1` reads
+last, into the top-left pixel; `virland-host` with `VGPU_VIRGL_PROBE=1` reads
 that pixel back through Metal after each export and logs it, and the
 sequence must read 0, 1, 2, ... Neither negative control (QEMU with
 `VGX_NO_DRAIN=1`, or `VGX_NO_WAIT=1`, which replies before the copy is
@@ -119,7 +107,7 @@ it does with other compositors, and then reuses them.
 ## Limitations
 
 - Every frame is a whole-buffer GPU copy in QEMU (damage is ignored).
-- Frame callbacks fire when VgpuHost's present command buffer completes, not
+- Frame callbacks fire when virland-host's present command buffer completes, not
   at display time, so a client can render faster than it is shown; the
   wl_shm and Vulkan paths still present on the main thread.
 - IOSurfaces are global (`IOSurfaceLookup`); any local process can read them.

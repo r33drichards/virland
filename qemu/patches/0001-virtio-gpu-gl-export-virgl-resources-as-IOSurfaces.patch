@@ -1,7 +1,7 @@
 Subject: [PATCH] virtio-gpu-gl: export virgl resources as IOSurfaces
 
 Add an "iosurface-export=<unix socket>" property to virtio-gpu-gl. A host
-process (vgpu-wayland's VgpuHost) sends a virtio-gpu resource id; QEMU
+process (virland-host) sends a virtio-gpu resource id; QEMU
 copies the resource's GL texture (in vrend's ANGLE share group) into an
 IOSurface-backed pbuffer, one per resource and reused, and replies with the
 IOSurface id. Protocol: include/hw/display/vgpu-iosurface-export.h.
@@ -911,7 +911,7 @@ index 000000000..2a18107dd
 +/*
 + * vgpu IOSurface export: wire protocol
 + *
-+ * A host process (the vgpu-wayland compositor) connects to the unix socket
++ * A host process (the virland host app) connects to the unix socket
 + * given by virtio-gpu-gl's "iosurface-export" property and asks QEMU to copy
 + * the current contents of a virgl resource (identified by the virtio-gpu
 + * resource id the guest proxy obtained with DRM_IOCTL_VIRTGPU_RESOURCE_INFO)

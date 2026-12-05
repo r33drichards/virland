@@ -3,7 +3,7 @@
 
 /*
  * Shared wire protocol, ivshmem-plain memory layout, GPU command ring format,
- * control-channel framing, and Linux DRM UAPI definitions for vgpu-wayland.
+ * control-channel framing, and Linux DRM UAPI definitions for virland.
  *
  * Compatible with:
  *   - Linux kernel C11 (__KERNEL__)

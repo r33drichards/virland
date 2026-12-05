@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 End-to-end protocol, ivshmem SPSC ring, Metal GPU Host, and Wayland Compositor
-smoke test against the real macOS VgpuHost binary.
+smoke test against the real macOS virland-host binary.
 
 Verifies both:
   - Milestone 1: wl_shm zero-copy Direct Buffer Pool -> Metal presentation
@@ -138,10 +138,10 @@ def push_gpu_cmd(mm: mmap.mmap, opcode: int, flags: int, fence_id: int, res_id: 
 
 def main():
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    host_bin = os.path.join(repo, "host", ".build", "release", "VgpuHost")
+    host_bin = os.path.join(repo, "host", ".build", "release", "virland-host")
     if not os.path.exists(host_bin):
-        host_bin = os.path.join(repo, "host", ".build", "debug", "VgpuHost")
-    assert os.path.exists(host_bin), f"VgpuHost binary not found at {host_bin}"
+        host_bin = os.path.join(repo, "host", ".build", "debug", "virland-host")
+    assert os.path.exists(host_bin), f"virland-host binary not found at {host_bin}"
 
     with tempfile.TemporaryDirectory(prefix="vgpu_smoke_") as tmp:
         shm_path = os.path.join(tmp, "vgpu_shm.bin")
@@ -165,7 +165,7 @@ def main():
                 if os.path.exists(sock_path):
                     break
                 time.sleep(0.1)
-            assert os.path.exists(sock_path), "VgpuHost did not create unix socket"
+            assert os.path.exists(sock_path), "virland-host did not create unix socket"
 
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(5.0)
@@ -219,7 +219,7 @@ def main():
             wire += wl_msg(10, 0, struct.pack("<I", 20))
             wire += wl_msg(12, 2, struct.pack("<II", 21, 20))
             wire += wl_msg(21, 1, struct.pack("<I", 22))
-            wire += wl_msg(22, 2, wl_str("VgpuHost Smoke Test"))
+            wire += wl_msg(22, 2, wl_str("virland-host Smoke Test"))
             wire += wl_msg(20, 6)  # wl_surface.commit (initial)
             send_frame(sock, MSG_WAYLAND_WIRE, cid, pack_wire_pkt(wire))
 
@@ -328,7 +328,7 @@ def main():
             send_frame(sock, MSG_CLIENT_DISCONNECT, cid)
             time.sleep(0.15)
             sock.close()
-            print("[PASS] All VgpuHost Milestone 1 & Milestone 2 checks succeeded!")
+            print("[PASS] All virland-host Milestone 1 & Milestone 2 checks succeeded!")
         finally:
             proc.terminate()
             try:
@@ -339,7 +339,7 @@ def main():
             mm.close()
             os.close(fd)
             if err:
-                print("--- VgpuHost stderr ---")
+                print("--- virland-host stderr ---")
                 print(err.decode(errors="replace"))
 
 

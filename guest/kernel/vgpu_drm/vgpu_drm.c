@@ -769,6 +769,6 @@ static void __exit vgpu_drm_exit(void)
 module_init(vgpu_drm_init);
 module_exit(vgpu_drm_exit);
 
-MODULE_AUTHOR("vgpu-wayland");
+MODULE_AUTHOR("virland");
 MODULE_DESCRIPTION("Hypervisor-decoupled Virtual GPU DRM Render Driver (ivshmem / nvdimm)");
 MODULE_LICENSE("GPL");

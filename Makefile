@@ -1,30 +1,42 @@
-# Root Makefile for vgpu-wayland (macOS Host + Linux Guest)
+# virland: macOS host (make host, make qemu) + Linux guest (make guest)
 
 UNAME_S := $(shell uname -s)
 
-.PHONY: all host guest guest-kernel guest-proxy guest-icd guest-tests clean
+.PHONY: all host host-debug qemu guest guest-kernel guest-helper guest-icd guest-tests clean
 
 ifeq ($(UNAME_S),Darwin)
-all: host
+all: host qemu
 else
 all: guest
 endif
 
+# --- macOS --------------------------------------------------------------------
+
+# host app: host/.build/release/virland-host
 host:
 	swift build --disable-sandbox -c release --package-path host
 
 host-debug:
 	swift build --disable-sandbox --package-path host
 
-guest: guest-kernel guest-proxy guest-icd guest-tests
+# patched QEMU, built against the installed UTM.app: qemu/build/out/qemu-system-aarch64
+qemu:
+	qemu/build.sh
 
+# --- Linux guest --------------------------------------------------------------
+
+guest: guest-kernel guest-helper guest-icd
+
+# kernel module: guest/kernel/vgpu_drm/virland_drm.ko
 guest-kernel:
 	$(MAKE) -C guest/kernel/vgpu_drm
 
-guest-proxy:
+# guest helper (Wayland proxy): guest/proxy/build/virland-proxy
+guest-helper:
 	cmake -S guest/proxy -B guest/proxy/build
 	cmake --build guest/proxy/build -j
 
+# Vulkan driver: guest/icd/build/libvulkan_virland.so + virland_icd.json
 guest-icd:
 	cmake -S guest/icd -B guest/icd/build
 	cmake --build guest/icd/build -j

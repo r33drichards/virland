@@ -313,10 +313,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_CreateInstance(
     if (pd.props.apiVersion > VK_API_VERSION_1_2) {
         pd.props.apiVersion = VK_API_VERSION_1_2;
     }
-    /* Append "(vgpu-wayland)" marker so vulkaninfo clearly identifies host GPU */
+    /* Append "(virland)" marker so vulkaninfo clearly identifies host GPU */
     std::string dname(pd.props.deviceName);
-    if (dname.find("vgpu") == std::string::npos) {
-        dname += " (VgpuHost)";
+    if (dname.find("virland") == std::string::npos) {
+        dname += " (virland)";
         std::strncpy(pd.props.deviceName, dname.c_str(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1);
         pd.props.deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1] = '\0';
     }
@@ -354,7 +354,7 @@ VKAPI_ATTR void VKAPI_CALL vgpu_GetPhysicalDeviceProperties2(VkPhysicalDevice pd
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
                 auto* dp = reinterpret_cast<VkPhysicalDeviceDriverProperties*>(p);
                 dp->driverID = VK_DRIVER_ID_MESA_KOSMICKRISP;
-                std::strncpy(dp->driverName, "vgpu-wayland", VK_MAX_DRIVER_NAME_SIZE - 1);
+                std::strncpy(dp->driverName, "virland", VK_MAX_DRIVER_NAME_SIZE - 1);
                 dp->driverName[VK_MAX_DRIVER_NAME_SIZE - 1] = '\0';
                 std::strncpy(dp->driverInfo, "Hypervisor-decoupled Vulkan -> Apple Metal", VK_MAX_DRIVER_INFO_SIZE - 1);
                 dp->driverInfo[VK_MAX_DRIVER_INFO_SIZE - 1] = '\0';
@@ -436,7 +436,7 @@ VKAPI_ATTR void VKAPI_CALL vgpu_GetPhysicalDeviceProperties2(VkPhysicalDevice pd
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
                 auto* v12 = reinterpret_cast<VkPhysicalDeviceVulkan12Properties*>(p);
                 v12->driverID = VK_DRIVER_ID_MESA_KOSMICKRISP;
-                std::strncpy(v12->driverName, "vgpu-wayland", VK_MAX_DRIVER_NAME_SIZE - 1);
+                std::strncpy(v12->driverName, "virland", VK_MAX_DRIVER_NAME_SIZE - 1);
                 v12->driverName[VK_MAX_DRIVER_NAME_SIZE - 1] = '\0';
                 std::strncpy(v12->driverInfo, "Hypervisor-decoupled Vulkan -> Apple Metal", VK_MAX_DRIVER_INFO_SIZE - 1);
                 v12->driverInfo[VK_MAX_DRIVER_INFO_SIZE - 1] = '\0';

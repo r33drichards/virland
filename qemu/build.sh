@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the patched QEMU that vgpu-wayland's virgl GL path needs
+# Build the patched QEMU that virland's virgl GL path needs
 # (virtio-gpu-gl "iosurface-export", see patches/ and docs/virgl_gl_path.md).
 #
 #   qemu/build.sh            fetch, patch, configure (once), build

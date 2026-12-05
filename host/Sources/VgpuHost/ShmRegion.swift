@@ -62,7 +62,7 @@ final class ShmRegion {
         ) else {
             munmap(mapped, alignedTotal)
             close(opened)
-            throw NSError(domain: "VgpuHost", code: -1,
+            throw NSError(domain: "virland", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "MTLDevice.makeBuffer(bytesNoCopy:) failed for ivshmem pool (offset=0x\(String(poolOff, radix: 16)), size=\(poolSz), pageSize=\(pageSize))"])
         }
         self.directPoolBuffer = mtlBuf

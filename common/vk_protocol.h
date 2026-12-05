@@ -2,11 +2,11 @@
 #define VGPU_VK_PROTOCOL_H
 
 /*
- * Phase 3 Vulkan Remoting Wire Protocol (Guest libvulkan_vgpu.so <-> Host MoltenVK).
+ * Phase 3 Vulkan Remoting Wire Protocol (Guest libvulkan_virland.so <-> Host MoltenVK).
  *
  * Transport:
  *   - Encapsulated in VGPU_MSG_VK_CALL / VGPU_MSG_VK_REPLY over the control stream
- *     (multiplexed by vgpu-wayland-proxy via $XDG_RUNTIME_DIR/vgpu-vk.sock).
+ *     (multiplexed by virland-proxy via $XDG_RUNTIME_DIR/vgpu-vk.sock).
  *   - Host-visible VkDeviceMemory is backed ZERO-COPY by vgpu_drm DIRECT_SHM
  *     (nvdimm/ivshmem) and imported into MoltenVK via VK_EXT_external_memory_host.
  *   - Swapchain VkImages are associated with vgpu_drm HOST_GPU host_resource_ids,

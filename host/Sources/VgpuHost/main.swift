@@ -6,7 +6,7 @@ import CVgpuVulkan
 
 private func printUsage() {
     fputs("""
-    Usage: VgpuHost [options]
+    Usage: virland-host [options]
     Options:
       --shm <path>           Path to shared memory backing file (default: /tmp/vgpu_shm.bin)
       --shm-size-mb <N>      Size of shared memory file in MiB (default: 256)
@@ -215,9 +215,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.compositor = comp
 
             ctrl.start()
-            fputs("[host] VgpuHost ready (single-process Vulkan/Metal GPU Host + Rootless Wayland Compositor)\n", stderr)
+            fputs("[host] virland-host ready (single-process Vulkan/Metal GPU Host + Rootless Wayland Compositor)\n", stderr)
         } catch {
-            fputs("[host] ERROR initializing VgpuHost: \(error.localizedDescription)\n", stderr)
+            fputs("[host] ERROR initializing virland-host: \(error.localizedDescription)\n", stderr)
             NSApp.terminate(nil)
         }
     }

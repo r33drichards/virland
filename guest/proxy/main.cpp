@@ -1194,7 +1194,7 @@ void print_usage(const char* argv0) {
         << "  --virtio <path>      Virtio-serial device (default: " << VGPU_VIRTIO_DEV_PATH << ")\n"
         << "  --tcp <host:port>    Connect via TCP instead of virtio-serial\n"
         << "  --unix <path>        Connect via Unix domain socket\n"
-        << "  --socket <name>      Wayland socket name under $XDG_RUNTIME_DIR (default: wayland-vgpu)\n"
+        << "  --socket <name>      Wayland socket name under $XDG_RUNTIME_DIR (default: wayland-virland)\n"
         << "  --drm-device <path>  Override vgpu_drm render node (default: auto-discover)\n"
         << "  -v, --verbose        Verbose logging\n";
 }
@@ -1207,7 +1207,7 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     TransportConfig tcfg{};
-    std::string socket_name = "wayland-vgpu";
+    std::string socket_name = "wayland-virland";
     std::string drm_path;
 
     for (int i = 1; i < argc; ++i) {

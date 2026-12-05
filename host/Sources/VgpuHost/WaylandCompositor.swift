@@ -576,7 +576,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
                 w.appendI32(340); w.appendI32(220)
                 w.appendI32(0)
                 w.appendString("Apple")
-                w.appendString("VgpuHost Display")
+                w.appendString("virland Display")
                 w.appendI32(0)
             })
             out.append(WlWriter.encodeMessage(objectId: newId, opcode: 1) { w in
@@ -595,7 +595,7 @@ final class WaylandCompositor: CompositorWindowDelegate {
                     w.appendString("VGPU-1")
                 })
                 out.append(WlWriter.encodeMessage(objectId: newId, opcode: 5) { w in
-                    w.appendString("Apple Silicon VgpuHost Display")
+                    w.appendString("Apple Silicon virland Display")
                 })
             }
             if ver >= 2 {

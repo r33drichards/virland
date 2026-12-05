@@ -7,7 +7,7 @@
  * quads), then writes its frame number into the top-left 8x8 block last:
  * R = frame % 256, G = (frame / 256) % 256. If the host copied a buffer
  * before the GPU had finished rendering it, that block would still hold an
- * older frame's number. Run VgpuHost with VGPU_VIRGL_PROBE=1; it logs the
+ * older frame's number. Run virland-host with VGPU_VIRGL_PROBE=1; it logs the
  * block's color for every exported frame, which must read 0, 1, 2, ...
  *
  *   virgl-fresh [-n frames] [-l quads per frame] [-w size] [-u (no vsync)]

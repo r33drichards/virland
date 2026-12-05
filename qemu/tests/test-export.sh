@@ -1,15 +1,15 @@
 #!/bin/bash
 # End-to-end test of the IOSurface export against a VM booted with
-#   EXPORT_SOCK=... qemu/run-vm.sh
+#   scripts/start-vm.sh (export socket: /tmp/virland/export.sock, or EXPORT_SOCK)
 #
-#   SSH="ssh -p 2222 user@127.0.0.1" EXPORT_SOCK=/tmp/vgx/export.sock qemu/tests/test-export.sh [png_dir]
+#   SSH="ssh -p 2222 user@127.0.0.1" qemu/tests/test-export.sh [png_dir]
 #
 # SSH must reach the guest non-interactively, with passwordless sudo there
 # (the test opens /dev/dri/renderD128).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 : "${SSH:?set SSH to the command that reaches the guest}"
-: "${EXPORT_SOCK:?set EXPORT_SOCK to the export socket}"
+EXPORT_SOCK="${EXPORT_SOCK:-/tmp/virland/export.sock}"
 CLIENT="$HERE/build/out/vgx-client"
 PNG_DIR="${1:-}"
 fail=0

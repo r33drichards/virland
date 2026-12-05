@@ -1975,7 +1975,7 @@ VgpuVkEngine* vgpu_vk_engine_create(
 
     VkApplicationInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    ai.pApplicationName = "VgpuHost";
+    ai.pApplicationName = "virland-host";
     ai.apiVersion = VK_API_VERSION_1_2;
 
     VkInstanceCreateInfo ici{};

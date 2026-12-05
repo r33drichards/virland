@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "VgpuHost",
+    name: "Virland",
     platforms: [
         .macOS(.v13)
     ],
     products: [
-        .executable(name: "VgpuHost", targets: ["VgpuHost"])
+        .executable(name: "virland-host", targets: ["VirlandHost"])
     ],
     targets: [
         .target(
@@ -29,7 +29,7 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "VgpuHost",
+            name: "VirlandHost",
             dependencies: ["CVgpuProtocol", "CVgpuVulkan"],
             path: "Sources/VgpuHost",
             linkerSettings: [

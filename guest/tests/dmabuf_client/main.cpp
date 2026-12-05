@@ -438,7 +438,7 @@ int main(int argc, char** argv) {
 
     app.display = wl_display_connect(nullptr);
     if (!app.display) {
-        std::cerr << "[dmabuf_client] ERROR: wl_display_connect failed (is WAYLAND_DISPLAY=wayland-vgpu set?)\n";
+        std::cerr << "[dmabuf_client] ERROR: wl_display_connect failed (is WAYLAND_DISPLAY=wayland-virland set?)\n";
         ::close(app.drm_fd);
         return 1;
     }
@@ -460,7 +460,7 @@ int main(int argc, char** argv) {
     xdg_surface_add_listener(app.xdg_surf, &kXdgSurfaceListener, &app);
     app.toplevel = xdg_surface_get_toplevel(app.xdg_surf);
     xdg_toplevel_add_listener(app.toplevel, &kToplevelListener, &app);
-    xdg_toplevel_set_title(app.toplevel, "VgpuHost DMA-BUF Zero-Copy Metal");
+    xdg_toplevel_set_title(app.toplevel, "virland DMA-BUF Zero-Copy Metal");
     xdg_toplevel_set_app_id(app.toplevel, "org.vgpu.dmabuf_client");
 
     // Initial empty commit to trigger xdg_surface.configure
