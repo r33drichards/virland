@@ -2,8 +2,9 @@
 
 Guest OpenGL / GLES clients can render on the host GPU with Mesa's **virgl**
 driver (virtio-gpu-gl in QEMU), while their windows are still composited
-rootless by VgpuHost. This needs the patched QEMU in `utm-qemu` (branch
-`utm-10.0.12`), which can copy a virgl resource into an IOSurface on request.
+rootless by VgpuHost. This needs QEMU with the patch in [`qemu/`](../qemu/README.md),
+which can copy a virgl resource into an IOSurface on request; `qemu/build.sh`
+builds it on top of the installed UTM.app.
 
 ```
 GL client ─ Mesa virgl ─▶ virtio-gpu resource (rendered by QEMU/virglrenderer/ANGLE)
@@ -45,10 +46,11 @@ its own path.
 ## Running
 
 QEMU must be the patched build with `iosurface-export` set and the usual vgpu
-devices (nvdimm + `org.vgpu.ctrl.0`). From `utm-qemu`:
+devices (nvdimm + `org.vgpu.ctrl.0`):
 
 ```bash
-VM=/path/to/vm.utm RUN_DIR=/tmp/vgx EXPORT_SOCK=/tmp/vgx/export.sock VGPU_DIR=/tmp/vgpu vgpu/run-vm.sh
+qemu/build.sh
+VM=/path/to/vm.utm RUN_DIR=/tmp/vgx EXPORT_SOCK=/tmp/vgx/export.sock VGPU_DIR=/tmp/vgpu qemu/run-vm.sh
 ```
 
 Host:

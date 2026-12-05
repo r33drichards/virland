@@ -32,7 +32,10 @@ guest-icd:
 guest-tests:
 	cmake -S guest/tests/dmabuf_client -B guest/tests/dmabuf_client/build
 	cmake --build guest/tests/dmabuf_client/build -j
+	cmake -S guest/tests/virgl_fresh -B guest/tests/virgl_fresh/build
+	cmake --build guest/tests/virgl_fresh/build -j
 
 clean:
-	rm -rf host/.build guest/proxy/build guest/icd/build guest/tests/dmabuf_client/build
+	rm -rf host/.build guest/proxy/build guest/icd/build guest/tests/dmabuf_client/build \
+		guest/tests/virgl_fresh/build
 	-$(MAKE) -C guest/kernel/vgpu_drm clean

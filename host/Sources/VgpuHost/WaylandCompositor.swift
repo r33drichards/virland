@@ -807,6 +807,12 @@ final class WaylandCompositor: CompositorWindowDelegate {
             params.offset = offset
             params.stride = stride > 0 ? stride : ref.stride
             params.hasPlane = ref.host_resource_id != 0
+            if params.virgl && virglExport == nil {
+                // a virtio-gpu buffer, but nothing can copy it out of QEMU:
+                // fail the buffer so the client can fall back
+                fputs("[wl] client #\(ctx.id) virgl dma-buf without --virgl-export; rejecting\n", stderr)
+                params.hasPlane = false
+            }
 
         case 2: // create(width, height, format, flags)
             guard let width = r.readI32(),
@@ -834,6 +840,10 @@ final class WaylandCompositor: CompositorWindowDelegate {
                   let _ = r.readU32() else { return }
             let buf = BufferObj(id: bufId, backing: dmabufBacking(params, width, height, format))
             ctx.objects[bufId] = .buffer(buf)
+            if !params.hasPlane || params.hostResourceId == 0 {
+                // the buffer exists (so its destroy is valid) but is unusable
+                sendEvents(ctx.id, wire: WlWriter.encodeMessage(objectId: paramsId, opcode: 1)) // failed
+            }
 
         default:
             break

@@ -1,0 +1,1016 @@
+Subject: [PATCH] virtio-gpu-gl: export virgl resources as IOSurfaces
+
+Add an "iosurface-export=<unix socket>" property to virtio-gpu-gl. A host
+process (vgpu-wayland's VgpuHost) sends a virtio-gpu resource id; QEMU
+copies the resource's GL texture (in vrend's ANGLE share group) into an
+IOSurface-backed pbuffer, one per resource and reused, and replies with the
+IOSurface id. Protocol: include/hw/display/vgpu-iosurface-export.h.
+
+- Before each copy the virtio-gpu control queue is drained, so vrend has
+  been handed everything the guest submitted before the request: the guest
+  does not have to wait on its buffer.
+- The copy is fenced with an MTLSharedEvent (EGL_ANGLE_metal_shared_event_
+  sync, on ANGLE's MTLDevice) and the reply is sent from its listener via a
+  bottom half, so QEMU's main loop never waits for the GPU. Without the
+  extension (ANGLE not on Metal) it falls back to glFinish.
+- Requests are queued and replied to strictly in order; a blocked guest
+  queue is retried every 500 us for up to 50 ms.
+- Knobs: VGX_STATS=1 (timing), VGX_NO_MTL_EVENT=1 (glFinish path),
+  VGX_NO_DRAIN=1 / VGX_NO_WAIT=1 (negative tests only).
+
+Applies on top of UTM's patches/qemu-10.0.12-utm.patch (see ../build.sh).
+---
+ hw/display/meson.build                       |   3 +
+ hw/display/virtio-gpu-gl.c                   |  21 +
+ hw/display/virtio-gpu-iosurface-export-mtl.m |  61 +++
+ hw/display/virtio-gpu-iosurface-export.c     | 706 +++++++++++++++++++++++++++
+ hw/display/virtio-gpu-iosurface-export.h     |  27 +
+ include/hw/display/vgpu-iosurface-export.h   |  65 +++
+ include/hw/virtio/virtio-gpu.h               |  10 +
+ meson.build                                  |   2 +
+ 8 files changed, 895 insertions(+)
+
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index b9fb33fdd..b41c5a128 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -80,6 +80,9 @@ if config_all_devices.has_key('CONFIG_VIRTIO_GPU')
+     virtio_gpu_gl_ss = ss.source_set()
+     virtio_gpu_gl_ss.add(when: ['CONFIG_VIRTIO_GPU', virgl, opengl],
+                          if_true: [files('virtio-gpu-gl.c', 'virtio-gpu-virgl.c'), pixman, virgl])
++    virtio_gpu_gl_ss.add(when: ['CONFIG_VIRTIO_GPU', virgl, opengl, iosurface, coref, metal],
++                         if_true: files('virtio-gpu-iosurface-export.c',
++                                        'virtio-gpu-iosurface-export-mtl.m'))
+     hw_display_modules += {'virtio-gpu-gl': virtio_gpu_gl_ss}
+   endif
+ 
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 30151268b..bab0ccd5d 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -150,6 +150,20 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
+ #endif
+ 
+     virtio_gpu_device_realize(qdev, errp);
++    if (*errp) {
++        return;
++    }
++
++    if (VIRTIO_GPU_GL(qdev)->iosurface_export) {
++#ifdef CONFIG_VGPU_IOSURFACE_EXPORT
++        VirtIOGPUGL *gl = VIRTIO_GPU_GL(qdev);
++
++        gl->iosurface_exporter =
++            virtio_gpu_iosurface_export_new(g, gl->iosurface_export, errp);
++#else
++        error_setg(errp, "iosurface-export is not supported by this build");
++#endif
++    }
+ }
+ 
+ static const Property virtio_gpu_gl_properties[] = {
+@@ -159,6 +173,7 @@ static const Property virtio_gpu_gl_properties[] = {
+                     VIRTIO_GPU_FLAG_VENUS_ENABLED, false),
+     DEFINE_PROP_BIT("neptune", VirtIOGPU, parent_obj.conf.flags,
+                     VIRTIO_GPU_FLAG_NEPTUNE_ENABLED, false),
++    DEFINE_PROP_STRING("iosurface-export", VirtIOGPUGL, iosurface_export),
+ };
+ 
+ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+@@ -166,6 +181,12 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+     VirtIOGPU *g = VIRTIO_GPU(qdev);
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(qdev);
+ 
++#ifdef CONFIG_VGPU_IOSURFACE_EXPORT
++    /* before virgl_renderer_cleanup(): it uses the renderer's GL contexts */
++    virtio_gpu_iosurface_export_free(gl->iosurface_exporter);
++    gl->iosurface_exporter = NULL;
++#endif
++
+     if (gl->renderer_state >= RS_INITED) {
+ #if VIRGL_VERSION_MAJOR >= 1
+         qemu_bh_delete(gl->cmdq_resume_bh);
+diff --git a/hw/display/virtio-gpu-iosurface-export-mtl.m b/hw/display/virtio-gpu-iosurface-export-mtl.m
+new file mode 100644
+index 000000000..bff5b6c3e
+--- /dev/null
++++ b/hw/display/virtio-gpu-iosurface-export-mtl.m
+@@ -0,0 +1,61 @@
++/*
++ * virtio-gpu-gl IOSurface export: Metal completion events
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++
++#import <Metal/Metal.h>
++
++#include "virtio-gpu-iosurface-export.h"
++
++struct VGXMtlEvent {
++    id<MTLSharedEvent> event;
++    MTLSharedEventListener *listener;
++    dispatch_queue_t queue;
++};
++
++VGXMtlEvent *vgx_mtl_event_new(void *mtl_device)
++{
++    VGXMtlEvent *e;
++    id<MTLDevice> dev = (id<MTLDevice>)mtl_device;
++    bool own_dev = false;
++
++    if (!dev) {
++        dev = MTLCreateSystemDefaultDevice();
++        own_dev = true;
++    }
++    if (!dev) {
++        return NULL;
++    }
++    e = g_new0(VGXMtlEvent, 1);
++    e->event = [dev newSharedEvent];
++    e->queue = dispatch_queue_create("org.qemu.vgpu-iosurface-export",
++                                     DISPATCH_QUEUE_SERIAL);
++    e->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:e->queue];
++    if (own_dev) {
++        [dev release];
++    }
++    if (!e->event || !e->listener) {
++        g_free(e);
++        return NULL;
++    }
++    return e;
++}
++
++void *vgx_mtl_event_object(VGXMtlEvent *e)
++{
++    return (void *)e->event;
++}
++
++void vgx_mtl_event_notify(VGXMtlEvent *e, uint64_t value,
++                          VGXMtlEventFunc *func, void *opaque)
++{
++    [e->event notifyListener:e->listener
++                     atValue:value
++                       block:^(id<MTLSharedEvent> ev, uint64_t v) {
++        func(opaque, v);
++    }];
++}
+diff --git a/hw/display/virtio-gpu-iosurface-export.c b/hw/display/virtio-gpu-iosurface-export.c
+new file mode 100644
+index 000000000..1aa477605
+--- /dev/null
++++ b/hw/display/virtio-gpu-iosurface-export.c
+@@ -0,0 +1,706 @@
++/*
++ * virtio-gpu-gl: export virgl resources as IOSurfaces to a host process
++ *
++ * Lets a rootless host compositor show guest windows rendered with virgl
++ * without reading pixels back to the guest: on request, the resource's GL
++ * texture (in vrend's ANGLE share group) is drawn into an IOSurface-backed
++ * EGL pbuffer and the IOSurface id is returned over a unix socket.
++ * Protocol: include/hw/display/vgpu-iosurface-export.h
++ *
++ * Ordering and completion, without blocking anyone:
++ *  - before copying, the virtio-gpu control queue is drained, so every
++ *    command the guest submitted before asking (through the compositor) has
++ *    been issued to vrend; the GPU then runs the copy after that rendering,
++ *    because ANGLE's contexts share one Metal command queue and vrend flushes
++ *    at each guest fence. The guest does not need to wait on its buffer.
++ *  - the copy is fenced with an MTLSharedEvent (EGL_ANGLE_metal_shared_event_
++ *    sync) and its reply is sent once the event fires, so the IOSurface is
++ *    complete when the client gets it and QEMU's main loop never waits for
++ *    the GPU (glFinish is the fallback without the extension).
++ *  - replies go out in request order; requests may be pipelined.
++ *
++ * Prototype limitations:
++ *  - one client connection at a time; IOSurfaces are global
++ *    (kIOSurfaceIsGlobal + IOSurfaceLookup) rather than mach-port shared
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/timer.h"
++#include "block/aio.h"
++#include "qapi/error.h"
++#include "qapi/qapi-types-sockets.h"
++#include "io/channel-socket.h"
++#include "io/net-listener.h"
++#include "hw/virtio/virtio-gpu.h"
++#include "hw/display/vgpu-iosurface-export.h"
++#include "ui/console.h"
++#include "ui/egl-helpers.h"
++#include "ui/shader.h"
++#include "virtio-gpu-iosurface-export.h"
++
++#include <virglrenderer.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include <IOSurface/IOSurfaceRef.h>
++
++#ifndef EGL_IOSURFACE_WRITE_HINT_ANGLE
++#define EGL_IOSURFACE_WRITE_HINT_ANGLE 0x0002
++#endif
++#ifndef GL_TEXTURE_RECTANGLE_ANGLE
++#define GL_TEXTURE_RECTANGLE_ANGLE 0x84F5
++#endif
++
++typedef struct VGXSurface {
++    uint32_t res_id;
++    uint32_t width;
++    uint32_t height;
++    IOSurfaceRef iosurface;
++    EGLSurface pbuffer;     /* pbuffer over the IOSurface ... */
++    egl_fb fb;              /* ... bound to fb.texture, drawn into via fb */
++} VGXSurface;
++
++typedef enum VGXPendingState {
++    VGX_QUEUED,     /* not executed yet (waiting for the guest's queue) */
++    VGX_ON_GPU,     /* copy submitted, waiting for its event value */
++    VGX_READY,      /* reply can be sent */
++} VGXPendingState;
++
++/* One request, from arrival until its reply is written (in order). */
++typedef struct VGXPending {
++    struct vgx_request req;
++    struct vgx_reply rep;
++    VGXPendingState state;
++    uint64_t value;         /* event value signaled when the copy is done */
++    EGLSync sync;
++    int64_t t_arrived;
++    int64_t t_submitted;
++} VGXPending;
++
++/* What the Metal event callback points at; outlives the exporter (leaked). */
++typedef struct VGXEventCtx {
++    VGXExport *x;           /* NULL once the exporter is gone */
++} VGXEventCtx;
++
++typedef struct VGXEventDone {
++    VGXEventCtx *ctx;
++    uint64_t value;
++} VGXEventDone;
++
++/* Give up waiting for a stuck guest command queue after this long. */
++#define VGX_DRAIN_TIMEOUT_US 50000
++#define VGX_RETRY_NS (500 * SCALE_US)
++
++struct VGXExport {
++    VirtIOGPU *g;
++    char *path;
++    QIONetListener *listener;
++    QIOChannelSocket *client;
++    guint client_watch;
++
++    QEMUGLContext ctx;      /* ours, in the same share group as vrend's */
++    QemuGLShader *gls;
++    EGLint pbuffer_target;  /* EGL_BIND_TO_TEXTURE_TARGET_ANGLE of the config */
++    GLenum tex_target;
++
++    GHashTable *surfaces;   /* res_id -> VGXSurface */
++    uint64_t seq;
++
++    GQueue pending;         /* VGXPending, in request order */
++    QEMUTimer *retry_timer; /* guest queue was blocked: try again */
++    bool pumping;
++
++    VGXMtlEvent *mtl_event; /* NULL: synchronous glFinish fallback */
++    VGXEventCtx *evctx;
++    uint64_t event_value;   /* last value handed to ANGLE */
++    uint64_t completed;     /* last value seen signaled (main loop) */
++
++    /* VGX_STATS=1: periodic timing summary on stderr */
++    bool stats;
++    /* negative tests only: VGX_NO_DRAIN=1 skips draining the guest queue,
++     * VGX_NO_WAIT=1 replies without waiting for the copy to complete */
++    bool no_drain;
++    bool no_wait;
++    uint64_t st_exports, st_cpu_us, st_gpu_us, st_drains, st_deferred;
++};
++
++static void vgx_pump(VGXExport *x);
++
++static QemuConsole *vgx_console(VGXExport *x)
++{
++    return x->g->parent_obj.scanout[0].con;
++}
++
++static void vgx_event_bh(void *opaque)
++{
++    VGXEventDone *d = opaque;
++    VGXExport *x = d->ctx->x;
++
++    if (x) {
++        x->completed = MAX(x->completed, d->value);
++        vgx_pump(x);
++    }
++    g_free(d);
++}
++
++/* Runs on the listener's dispatch queue: only hand off to the main loop. */
++static void vgx_event_cb(void *opaque, uint64_t value)
++{
++    VGXEventDone *d = g_new(VGXEventDone, 1);
++
++    d->ctx = opaque;
++    d->value = value;
++    aio_bh_schedule_oneshot(qemu_get_aio_context(), vgx_event_bh, d);
++}
++
++static void vgx_event_init(VGXExport *x)
++{
++    void *mtl_device = NULL;
++
++    if (getenv("VGX_NO_MTL_EVENT")) {
++        info_report("vgpu-export: VGX_NO_MTL_EVENT set, copies use glFinish");
++        return;
++    }
++    if (!epoxy_has_egl_extension(qemu_egl_display,
++                                 "EGL_ANGLE_metal_shared_event_sync")) {
++        warn_report("vgpu-export: no EGL_ANGLE_metal_shared_event_sync (ANGLE "
++                    "not on Metal? set ANGLE_DEFAULT_PLATFORM=metal), "
++                    "copies use glFinish on the main loop");
++        return;
++    }
++    /* the event must belong to ANGLE's MTLDevice (set up with the display) */
++    mtl_device = qemu_egl_angle_native_device;
++    x->mtl_event = vgx_mtl_event_new(mtl_device);
++    if (!x->mtl_event) {
++        warn_report("vgpu-export: cannot create MTLSharedEvent, using glFinish");
++        return;
++    }
++    x->evctx = g_new0(VGXEventCtx, 1);
++    x->evctx->x = x;
++    info_report("vgpu-export: copies complete asynchronously (MTLSharedEvent%s)",
++                mtl_device ? " on ANGLE's device" : "");
++}
++
++/* Must be called with vrend's context 0 current, so ours joins its share group. */
++static bool vgx_gl_init(VGXExport *x)
++{
++    QemuConsole *con = vgx_console(x);
++    QEMUGLParams params = { .major_ver = 3, .minor_ver = 0 };
++
++    if (x->ctx) {
++        return dpy_gl_ctx_make_current(con, x->ctx) == 0;
++    }
++    if (!con || !console_has_gl(con) || !qemu_egl_display) {
++        error_report("vgpu-export: no EGL display (needs -spice gl=es)");
++        return false;
++    }
++    if (eglGetConfigAttrib(qemu_egl_display, qemu_egl_config,
++                           EGL_BIND_TO_TEXTURE_TARGET_ANGLE,
++                           &x->pbuffer_target) != EGL_TRUE) {
++        error_report("vgpu-export: EGL config cannot bind IOSurface pbuffers");
++        return false;
++    }
++    if (x->pbuffer_target == EGL_TEXTURE_2D) {
++        x->tex_target = GL_TEXTURE_2D;
++    } else if (x->pbuffer_target == EGL_TEXTURE_RECTANGLE_ANGLE) {
++        x->tex_target = GL_TEXTURE_RECTANGLE_ANGLE;
++    } else {
++        error_report("vgpu-export: unsupported pbuffer texture target 0x%x",
++                     x->pbuffer_target);
++        return false;
++    }
++
++    x->ctx = dpy_gl_ctx_create(con, &params);
++    if (!x->ctx || dpy_gl_ctx_make_current(con, x->ctx) != 0) {
++        error_report("vgpu-export: cannot create GL context");
++        x->ctx = NULL;
++        return false;
++    }
++    x->gls = qemu_gl_init_shader();
++    vgx_event_init(x);
++    return true;
++}
++
++static void vgx_cf_add_int(CFMutableDictionaryRef dict, CFStringRef key,
++                           int32_t value)
++{
++    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type,
++                                     &value);
++    CFDictionaryAddValue(dict, key, num);
++    CFRelease(num);
++}
++
++/* Our context must be current. */
++static void vgx_surface_free(gpointer data)
++{
++    VGXSurface *s = data;
++
++    egl_fb_destroy(&s->fb);
++    if (s->pbuffer) {
++        eglReleaseTexImage(qemu_egl_display, s->pbuffer, EGL_BACK_BUFFER);
++        eglDestroySurface(qemu_egl_display, s->pbuffer);
++    }
++    if (s->iosurface) {
++        CFRelease(s->iosurface);
++    }
++    g_free(s);
++}
++
++/* Our context must be current. */
++static VGXSurface *vgx_surface_new(VGXExport *x, uint32_t res_id,
++                                   uint32_t width, uint32_t height)
++{
++    VGXSurface *s = g_new0(VGXSurface, 1);
++    CFMutableDictionaryRef props;
++    const EGLint attribs[] = {
++        EGL_WIDTH,                         (EGLint)width,
++        EGL_HEIGHT,                        (EGLint)height,
++        EGL_IOSURFACE_PLANE_ANGLE,         0,
++        EGL_TEXTURE_TARGET,                x->pbuffer_target,
++        EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, GL_BGRA_EXT,
++        EGL_TEXTURE_FORMAT,                EGL_TEXTURE_RGBA,
++        EGL_TEXTURE_TYPE_ANGLE,            GL_UNSIGNED_BYTE,
++        EGL_IOSURFACE_USAGE_HINT_ANGLE,    EGL_IOSURFACE_WRITE_HINT_ANGLE,
++        EGL_NONE,
++    };
++
++    s->res_id = res_id;
++    s->width = width;
++    s->height = height;
++
++    props = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
++                                      &kCFTypeDictionaryKeyCallBacks,
++                                      &kCFTypeDictionaryValueCallBacks);
++    vgx_cf_add_int(props, kIOSurfaceWidth, width);
++    vgx_cf_add_int(props, kIOSurfaceHeight, height);
++    vgx_cf_add_int(props, kIOSurfacePixelFormat, 'BGRA');
++    vgx_cf_add_int(props, kIOSurfaceBytesPerElement, 4);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    /* prototype: lets the compositor IOSurfaceLookup() the id */
++    CFDictionaryAddValue(props, kIOSurfaceIsGlobal, kCFBooleanTrue);
++#pragma clang diagnostic pop
++    s->iosurface = IOSurfaceCreate(props);
++    CFRelease(props);
++    if (!s->iosurface) {
++        error_report("vgpu-export: IOSurfaceCreate %ux%u failed", width, height);
++        goto fail;
++    }
++
++    s->pbuffer = eglCreatePbufferFromClientBuffer(qemu_egl_display,
++                                                  EGL_IOSURFACE_ANGLE,
++                                                  s->iosurface,
++                                                  qemu_egl_config, attribs);
++    if (s->pbuffer == EGL_NO_SURFACE) {
++        error_report("vgpu-export: IOSurface pbuffer failed: %s",
++                     qemu_egl_get_error_string());
++        s->pbuffer = NULL;
++        goto fail;
++    }
++
++    /* same sequence as UTM's spice_iosurface_create_egl() */
++    egl_fb_setup_new_tex_target(&s->fb, width, height, x->tex_target);
++    if (!eglBindTexImage(qemu_egl_display, s->pbuffer, EGL_BACK_BUFFER)) {
++        error_report("vgpu-export: eglBindTexImage failed: %s",
++                     qemu_egl_get_error_string());
++        goto fail;
++    }
++    return s;
++
++fail:
++    vgx_surface_free(s);
++    return NULL;
++}
++
++/*
++ * Make sure vrend has been handed every command the guest queued: the guest
++ * submitted its frame before committing it, and the compositor asks only
++ * after the commit. False while the queue is blocked (e.g. renderer_blocked).
++ */
++static bool vgx_guest_queue_drained(VGXExport *x)
++{
++    VirtIOGPU *g = x->g;
++
++    if (x->no_drain) {
++        return true;
++    }
++    if (!virtio_queue_empty(g->ctrl_vq)) {
++        VIRTIO_GPU_GET_CLASS(g)->handle_ctrl(VIRTIO_DEVICE(g), g->ctrl_vq);
++        x->st_drains++;
++    } else if (!QTAILQ_EMPTY(&g->cmdq)) {
++        virtio_gpu_process_cmdq(g);
++        x->st_drains++;
++    }
++    return QTAILQ_EMPTY(&g->cmdq);
++}
++
++/* Submits the copy; sets p->state to VGX_ON_GPU, or VGX_READY when done/failed. */
++static uint32_t vgx_export(VGXExport *x, VGXPending *p)
++{
++    const struct vgx_request *req = &p->req;
++    struct vgx_reply *rep = &p->rep;
++    struct virgl_renderer_resource_info_ext ext;
++    struct virgl_renderer_resource_info *info = &ext.base;
++    VGXSurface *s;
++    egl_fb src = {};
++    bool flip;
++    int64_t t0;
++    uint32_t err = 0;
++
++    memset(&ext, 0, sizeof(ext));
++    if (virgl_renderer_resource_get_info_ext(req->res_id, &ext) != 0) {
++        return ENOENT;
++    }
++    if (!info->tex_id) {
++        return ENOTSUP; /* e.g. a venus/blob resource with no GL texture */
++    }
++
++    switch (req->flags & VGX_FLIP_MASK) {
++    case VGX_FLIP_NONE:
++        flip = false;
++        break;
++    case VGX_FLIP_ALWAYS:
++        flip = true;
++        break;
++    default:
++        flip = !(info->flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP);
++        break;
++    }
++
++    /* vrend's ctx 0 current => a new context shares its textures */
++    virgl_renderer_force_ctx_0();
++    if (!vgx_gl_init(x)) {
++        err = EIO;
++        goto out;
++    }
++
++    s = g_hash_table_lookup(x->surfaces, GUINT_TO_POINTER(req->res_id));
++    if (s && (s->width != info->width || s->height != info->height)) {
++        g_hash_table_remove(x->surfaces, GUINT_TO_POINTER(req->res_id));
++        s = NULL;
++    }
++    if (!s) {
++        s = vgx_surface_new(x, req->res_id, info->width, info->height);
++        if (!s) {
++            err = ENOMEM;
++            goto out;
++        }
++        g_hash_table_insert(x->surfaces, GUINT_TO_POINTER(req->res_id), s);
++        rep->created = 1;
++    }
++
++    t0 = g_get_monotonic_time();
++    egl_fb_setup_for_tex(&src, info->width, info->height, info->tex_id, false);
++    egl_texture_blit(x->gls, &s->fb, &src, flip);
++    egl_fb_destroy(&src); /* framebuffer only; the texture is vrend's */
++
++    p->sync = EGL_NO_SYNC;
++    if (x->no_wait) {
++        glFlush();
++        p->state = VGX_READY;
++        rep->copy_us = 0;
++    } else if (x->mtl_event) {
++        uint64_t v = x->event_value + 1;
++        const EGLAttrib attrs[] = {
++            EGL_SYNC_METAL_SHARED_EVENT_OBJECT_ANGLE,
++            (EGLAttrib)vgx_mtl_event_object(x->mtl_event),
++            EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_LO_ANGLE,
++            (EGLAttrib)(v & 0xffffffffu),
++            EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_HI_ANGLE,
++            (EGLAttrib)(v >> 32),
++            EGL_NONE,
++        };
++        p->sync = eglCreateSync(qemu_egl_display,
++                                EGL_SYNC_METAL_SHARED_EVENT_ANGLE, attrs);
++        if (p->sync == EGL_NO_SYNC) {
++            warn_report("vgpu-export: eglCreateSync(metal event) failed: %s; "
++                        "falling back to glFinish", qemu_egl_get_error_string());
++        }
++    }
++    if (x->no_wait) {
++        /* replied as is */
++    } else if (p->sync != EGL_NO_SYNC) {
++        glFlush();                      /* commit the copy to the GPU */
++        p->value = ++x->event_value;
++        p->state = VGX_ON_GPU;
++        p->t_submitted = g_get_monotonic_time();
++        vgx_mtl_event_notify(x->mtl_event, p->value, vgx_event_cb, x->evctx);
++    } else {
++        glFinish();
++        p->state = VGX_READY;
++        rep->copy_us = g_get_monotonic_time() - t0;
++    }
++    x->st_cpu_us += g_get_monotonic_time() - t0;
++
++    rep->iosurface_id = IOSurfaceGetID(s->iosurface);
++    rep->width = info->width;
++    rep->height = info->height;
++    rep->seq = ++x->seq;
++
++out:
++    /* hand the GL state back to vrend */
++    virgl_renderer_force_ctx_0();
++    return err;
++}
++
++static void vgx_release(VGXExport *x, uint32_t res_id)
++{
++    if (!x->ctx || !g_hash_table_contains(x->surfaces, GUINT_TO_POINTER(res_id))) {
++        return;
++    }
++    dpy_gl_ctx_make_current(vgx_console(x), x->ctx);
++    g_hash_table_remove(x->surfaces, GUINT_TO_POINTER(res_id));
++    virgl_renderer_force_ctx_0();
++}
++
++static void vgx_pending_free(gpointer data)
++{
++    VGXPending *p = data;
++
++    if (p->sync != EGL_NO_SYNC) {
++        eglDestroySync(qemu_egl_display, p->sync);
++    }
++    g_free(p);
++}
++
++static void vgx_release_all(VGXExport *x)
++{
++    if (!x->ctx || !g_hash_table_size(x->surfaces)) {
++        return;
++    }
++    dpy_gl_ctx_make_current(vgx_console(x), x->ctx);
++    g_hash_table_remove_all(x->surfaces);
++    virgl_renderer_force_ctx_0();
++}
++
++static void vgx_drop_client(VGXExport *x)
++{
++    if (x->client_watch) {
++        g_source_remove(x->client_watch);
++        x->client_watch = 0;
++    }
++    if (x->client) {
++        qio_channel_close(QIO_CHANNEL(x->client), NULL);
++        object_unref(OBJECT(x->client));
++        x->client = NULL;
++    }
++    /* copies still on the GPU just complete into the void */
++    g_queue_clear_full(&x->pending, vgx_pending_free);
++    timer_del(x->retry_timer);
++    /* the client's IOSurface references keep its surfaces alive */
++    vgx_release_all(x);
++    x->seq = 0;
++}
++
++/* Executes p; false if it has to wait for the guest's command queue. */
++static bool vgx_execute(VGXExport *x, VGXPending *p)
++{
++    p->rep.magic = VGX_MAGIC;
++    p->rep.res_id = p->req.res_id;
++    p->state = VGX_READY;
++
++    if (p->req.magic != VGX_MAGIC) {
++        p->rep.status = EPROTO;
++    } else if (VIRTIO_GPU_GL(x->g)->renderer_state != RS_INITED) {
++        p->rep.status = EAGAIN; /* guest has not started using virgl yet */
++    } else if (p->req.op == VGX_OP_EXPORT) {
++        if (!vgx_guest_queue_drained(x)) {
++            if (g_get_monotonic_time() - p->t_arrived < VGX_DRAIN_TIMEOUT_US) {
++                p->state = VGX_QUEUED;
++                return false;
++            }
++            warn_report_once("vgpu-export: guest command queue stuck, "
++                             "exporting anyway (frame may be stale)");
++        }
++        p->rep.status = vgx_export(x, p);
++        if (p->rep.status) {
++            p->state = VGX_READY;
++        }
++    } else if (p->req.op == VGX_OP_RELEASE) {
++        vgx_release(x, p->req.res_id);
++    } else {
++        p->rep.status = EOPNOTSUPP;
++    }
++    return true;
++}
++
++static void vgx_stats(VGXExport *x, VGXPending *p)
++{
++    if (p->req.op != VGX_OP_EXPORT || p->rep.status) {
++        return;
++    }
++    x->st_exports++;
++    x->st_gpu_us += p->rep.copy_us;
++    if (x->stats && x->st_exports % 300 == 0) {
++        info_report("vgpu-export: %" PRIu64 " exports: main loop %" PRIu64
++                    " us/export, submit->done %" PRIu64 " us, queue drains %"
++                    PRIu64 ", deferred %" PRIu64,
++                    x->st_exports, x->st_cpu_us / x->st_exports,
++                    x->st_gpu_us / x->st_exports, x->st_drains, x->st_deferred);
++    }
++}
++
++/* Executes queued requests in order and writes every reply that is due. */
++static void vgx_pump(VGXExport *x)
++{
++    Error *local_err = NULL;
++    GList *l;
++
++    if (x->pumping) {
++        return;
++    }
++    x->pumping = true;
++
++    for (l = x->pending.head; l; l = l->next) {
++        VGXPending *p = l->data;
++        if (p->state == VGX_QUEUED && !vgx_execute(x, p)) {
++            x->st_deferred++;
++            timer_mod(x->retry_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + VGX_RETRY_NS);
++            break;
++        }
++    }
++
++    while (!g_queue_is_empty(&x->pending)) {
++        VGXPending *p = g_queue_peek_head(&x->pending);
++
++        if (p->state == VGX_ON_GPU && p->value <= x->completed) {
++            p->rep.copy_us = g_get_monotonic_time() - p->t_submitted;
++            p->state = VGX_READY;
++        }
++        if (p->state != VGX_READY) {
++            break;
++        }
++        g_queue_pop_head(&x->pending);
++        p->rep.seq = ++x->seq;
++        vgx_stats(x, p);
++        if (qio_channel_write_all(QIO_CHANNEL(x->client), (char *)&p->rep,
++                                  sizeof(p->rep), &local_err) < 0) {
++            error_report_err(local_err);
++            vgx_pending_free(p);
++            vgx_drop_client(x);
++            break;
++        }
++        vgx_pending_free(p);
++    }
++    x->pumping = false;
++}
++
++static void vgx_retry(void *opaque)
++{
++    vgx_pump(opaque);
++}
++
++static gboolean vgx_client_readable(QIOChannel *ioc, GIOCondition cond,
++                                    gpointer opaque)
++{
++    VGXExport *x = opaque;
++    VGXPending *p = g_new0(VGXPending, 1);
++    Error *local_err = NULL;
++    int r;
++
++    r = qio_channel_read_all_eof(ioc, (char *)&p->req, sizeof(p->req),
++                                 &local_err);
++    if (r <= 0) {
++        if (r < 0) {
++            error_report_err(local_err);
++        }
++        g_free(p);
++        x->client_watch = 0;   /* returning G_SOURCE_REMOVE drops it */
++        vgx_drop_client(x);
++        return G_SOURCE_REMOVE;
++    }
++    p->state = VGX_QUEUED;
++    p->sync = EGL_NO_SYNC;
++    p->t_arrived = g_get_monotonic_time();
++    g_queue_push_tail(&x->pending, p);
++    vgx_pump(x);
++    return x->client ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
++}
++
++static void vgx_accept(QIONetListener *listener, QIOChannelSocket *sioc,
++                       gpointer opaque)
++{
++    VGXExport *x = opaque;
++
++    if (x->client) {
++        info_report("vgpu-export: new client replaces the previous one");
++        vgx_drop_client(x);
++    }
++    object_ref(OBJECT(sioc));
++    x->client = sioc;
++    qio_channel_set_name(QIO_CHANNEL(sioc), "vgpu-iosurface-export-client");
++    qio_channel_set_blocking(QIO_CHANNEL(sioc), true, NULL);
++    x->client_watch = qio_channel_add_watch(QIO_CHANNEL(sioc),
++                                            G_IO_IN | G_IO_HUP | G_IO_ERR,
++                                            vgx_client_readable, x, NULL);
++}
++
++VGXExport *virtio_gpu_iosurface_export_new(VirtIOGPU *g, const char *path,
++                                           Error **errp)
++{
++    VGXExport *x = g_new0(VGXExport, 1);
++    SocketAddress addr = {
++        .type = SOCKET_ADDRESS_TYPE_UNIX,
++        .u.q_unix.path = (char *)path,
++    };
++
++    x->g = g;
++    x->path = g_strdup(path);
++    x->surfaces = g_hash_table_new_full(NULL, NULL, NULL, vgx_surface_free);
++    g_queue_init(&x->pending);
++    x->retry_timer = timer_new_ns(QEMU_CLOCK_REALTIME, vgx_retry, x);
++    x->stats = getenv("VGX_STATS") != NULL;
++    x->no_drain = getenv("VGX_NO_DRAIN") != NULL;
++    x->no_wait = getenv("VGX_NO_WAIT") != NULL;
++    if (x->no_wait) {
++        warn_report("vgpu-export: VGX_NO_WAIT set, replies may precede the copy");
++    }
++    if (x->no_drain) {
++        warn_report("vgpu-export: VGX_NO_DRAIN set, frames may be stale");
++    }
++    x->listener = qio_net_listener_new();
++    qio_net_listener_set_name(x->listener, "vgpu-iosurface-export");
++    unlink(path);
++    if (qio_net_listener_open_sync(x->listener, &addr, 1, errp) < 0) {
++        object_unref(OBJECT(x->listener));
++        g_hash_table_destroy(x->surfaces);
++        timer_free(x->retry_timer);
++        g_free(x->path);
++        g_free(x);
++        return NULL;
++    }
++    qio_net_listener_set_client_func(x->listener, vgx_accept, x, NULL);
++    info_report("vgpu-export: listening on %s", path);
++    return x;
++}
++
++void virtio_gpu_iosurface_export_free(VGXExport *x)
++{
++    if (!x) {
++        return;
++    }
++    vgx_drop_client(x);
++    timer_free(x->retry_timer);
++    if (x->evctx) {
++        /* the Metal listener may still call back: leave it a dead context */
++        x->evctx->x = NULL;
++    }
++    qio_net_listener_disconnect(x->listener);
++    object_unref(OBJECT(x->listener));
++    unlink(x->path);
++    if (x->ctx) {
++        dpy_gl_ctx_make_current(vgx_console(x), x->ctx);
++        g_hash_table_destroy(x->surfaces);
++        qemu_gl_fini_shader(x->gls);
++        dpy_gl_ctx_destroy(vgx_console(x), x->ctx);
++        virgl_renderer_force_ctx_0();
++    } else {
++        g_hash_table_destroy(x->surfaces);
++    }
++    g_free(x->path);
++    g_free(x);
++}
+diff --git a/hw/display/virtio-gpu-iosurface-export.h b/hw/display/virtio-gpu-iosurface-export.h
+new file mode 100644
+index 000000000..fedc51b5f
+--- /dev/null
++++ b/hw/display/virtio-gpu-iosurface-export.h
+@@ -0,0 +1,27 @@
++/*
++ * virtio-gpu-gl IOSurface export: Metal completion events (Objective-C side)
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#ifndef HW_DISPLAY_VIRTIO_GPU_IOSURFACE_EXPORT_H
++#define HW_DISPLAY_VIRTIO_GPU_IOSURFACE_EXPORT_H
++
++/*
++ * An MTLSharedEvent that ANGLE signals when GL work completes on the GPU
++ * (EGL_ANGLE_metal_shared_event_sync), plus a listener that calls back on a
++ * private dispatch queue: the callback must only hand off to the main loop.
++ */
++typedef struct VGXMtlEvent VGXMtlEvent;
++typedef void VGXMtlEventFunc(void *opaque, uint64_t value);
++
++/* mtl_device: ANGLE's id<MTLDevice>, or NULL for the system default. */
++VGXMtlEvent *vgx_mtl_event_new(void *mtl_device);
++/* The id<MTLSharedEvent>, for EGL_SYNC_METAL_SHARED_EVENT_OBJECT_ANGLE. */
++void *vgx_mtl_event_object(VGXMtlEvent *e);
++/* Calls func(opaque, value) once the event reaches value (or already has). */
++void vgx_mtl_event_notify(VGXMtlEvent *e, uint64_t value,
++                          VGXMtlEventFunc *func, void *opaque);
++
++#endif
+diff --git a/include/hw/display/vgpu-iosurface-export.h b/include/hw/display/vgpu-iosurface-export.h
+new file mode 100644
+index 000000000..2a18107dd
+--- /dev/null
++++ b/include/hw/display/vgpu-iosurface-export.h
+@@ -0,0 +1,65 @@
++/*
++ * vgpu IOSurface export: wire protocol
++ *
++ * A host process (the vgpu-wayland compositor) connects to the unix socket
++ * given by virtio-gpu-gl's "iosurface-export" property and asks QEMU to copy
++ * the current contents of a virgl resource (identified by the virtio-gpu
++ * resource id the guest proxy obtained with DRM_IOCTL_VIRTGPU_RESOURCE_INFO)
++ * into an IOSurface it can look up and display.
++ *
++ * Every message is a fixed-size little-endian struct; one reply per request,
++ * in request order. Requests may be pipelined: QEMU never waits for the GPU
++ * on its main loop, it replies to an export once the copy has completed.
++ * An export is ordered after everything the guest submitted to virtio-gpu
++ * before the request arrived, so the guest need not wait on its buffer.
++ * This header is plain C so out-of-tree clients can include it.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#ifndef HW_DISPLAY_VGPU_IOSURFACE_EXPORT_H
++#define HW_DISPLAY_VGPU_IOSURFACE_EXPORT_H
++
++#include <stdint.h>
++
++#define VGX_MAGIC   0x58454756u /* "VGEX" */
++#define VGX_VERSION 1u
++
++enum vgx_op {
++    /*
++     * Copy resource res_id into its IOSurface (created on first use or when
++     * the resource size changes) and reply once the copy has completed on
++     * the GPU. The same IOSurface is reused for later exports of res_id.
++     */
++    VGX_OP_EXPORT = 1,
++    /* Drop the IOSurface kept for res_id. */
++    VGX_OP_RELEASE = 2,
++};
++
++/* request flags for VGX_OP_EXPORT: vertical orientation of the copy */
++#define VGX_FLIP_MASK   0x3u
++#define VGX_FLIP_AUTO   0x0u /* flip unless the resource is Y_0_TOP */
++#define VGX_FLIP_NONE   0x1u
++#define VGX_FLIP_ALWAYS 0x2u
++
++struct vgx_request {
++    uint32_t magic;     /* VGX_MAGIC */
++    uint32_t op;        /* enum vgx_op */
++    uint32_t res_id;    /* virtio-gpu resource id */
++    uint32_t flags;     /* VGX_FLIP_* */
++};
++
++struct vgx_reply {
++    uint32_t magic;         /* VGX_MAGIC */
++    uint32_t status;        /* 0, or a positive errno value */
++    uint32_t res_id;
++    uint32_t iosurface_id;  /* IOSurfaceGetID(); look up with IOSurfaceLookup() */
++    uint32_t width;
++    uint32_t height;
++    uint32_t created;       /* 1 if a new IOSurface was allocated by this request */
++    uint32_t copy_us;       /* copy submitted -> completed (or glFinish time) */
++    uint64_t seq;           /* per-connection reply counter */
++};
++
++#endif /* HW_DISPLAY_VGPU_IOSURFACE_EXPORT_H */
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 75dfba47e..3061a7ab6 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -291,6 +291,12 @@ typedef enum {
+ 
+ struct virtio_gpu_virgl_hostmem_region;
+ 
++/* hw/display/virtio-gpu-iosurface-export.c */
++typedef struct VGXExport VGXExport;
++VGXExport *virtio_gpu_iosurface_export_new(VirtIOGPU *g, const char *path,
++                                           Error **errp);
++void virtio_gpu_iosurface_export_free(VGXExport *x);
++
+ struct VirtIOGPUGL {
+     struct VirtIOGPU parent_obj;
+ 
+@@ -308,6 +314,10 @@ struct VirtIOGPUGL {
+     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
+     /* fences retire via async_fence_bh; fence_poll is only a watchdog */
+     bool async_fence_enabled;
++
++    /* "iosurface-export" property: unix socket path, see vgpu-iosurface-export.h */
++    char *iosurface_export;
++    VGXExport *iosurface_exporter;
+ };
+ 
+ struct VhostUserGPU {
+diff --git a/meson.build b/meson.build
+index 988baecc4..47b04ce08 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2635,6 +2635,8 @@ config_host_data.set('CONFIG_X11', x11.found())
+ config_host_data.set('CONFIG_DBUS_DISPLAY', dbus_display)
+ config_host_data.set('CONFIG_CFI', get_option('cfi'))
+ config_host_data.set('CONFIG_IOSURFACE', iosurface.found())
++config_host_data.set('CONFIG_VGPU_IOSURFACE_EXPORT',
++                     iosurface.found() and metal.found() and virgl.found() and opengl.found())
+ config_host_data.set('CONFIG_SELINUX', selinux.found())
+ config_host_data.set('CONFIG_XEN_BACKEND', xen.found())
+ config_host_data.set('CONFIG_LIBDW', libdw.found())

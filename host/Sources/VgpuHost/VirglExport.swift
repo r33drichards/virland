@@ -3,7 +3,7 @@ import IOSurface
 import Metal
 
 /// Client of QEMU's virtio-gpu-gl `iosurface-export` socket (patched QEMU, see
-/// utm-qemu/include/hw/display/vgpu-iosurface-export.h).
+/// qemu/README.md; protocol in include/hw/display/vgpu-iosurface-export.h).
 ///
 /// Guest GL clients render with Mesa virgl into virtio-gpu resources; the proxy
 /// forwards each wl_buffer's resource id. On commit we ask QEMU to copy that
