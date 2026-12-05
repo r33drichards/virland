@@ -1068,20 +1068,33 @@ VKAPI_ATTR VkResult VKAPI_CALL vgpu_AllocateDescriptorSets(
     VkDevice device, const VkDescriptorSetAllocateInfo* pInfo, VkDescriptorSet* pSets) {
     auto* dev = from_handle<VgpuDevice>(device);
     std::vector<uint64_t> lids, ds_ids;
+    std::vector<VgpuHandle*> handles;
     lids.reserve(pInfo->descriptorSetCount);
     ds_ids.reserve(pInfo->descriptorSetCount);
+    handles.reserve(pInfo->descriptorSetCount);
     for (uint32_t i = 0; i < pInfo->descriptorSetCount; ++i) {
         lids.push_back(handle_id(pInfo->pSetLayouts[i]));
         auto* h = new VgpuHandle{alloc_id()};
+        handles.push_back(h);
         ds_ids.push_back(h->id);
-        pSets[i] = to_handle<VkDescriptorSet>(h);
     }
     ByteWriter w;
     w.write_u64(dev->id);
     w.write_u64(handle_id(pInfo->descriptorPool));
     w.write_array(lids.data(), static_cast<uint32_t>(lids.size()));
     w.write_array(ds_ids.data(), static_cast<uint32_t>(ds_ids.size()));
-    dev->instance->channel.call_async(VGPU_VK_OP_ALLOCATE_DESCRIPTOR_SETS, w);
+
+    int32_t vkr = VK_ERROR_OUT_OF_POOL_MEMORY;
+    std::vector<uint8_t> reply;
+    if (!dev->instance->channel.call_sync(VGPU_VK_OP_ALLOCATE_DESCRIPTOR_SETS, w, vkr, reply) ||
+        vkr != VK_SUCCESS) {
+        for (auto* h : handles) delete h;
+        for (uint32_t i = 0; i < pInfo->descriptorSetCount; ++i) pSets[i] = VK_NULL_HANDLE;
+        return static_cast<VkResult>(vkr);
+    }
+    for (uint32_t i = 0; i < pInfo->descriptorSetCount; ++i) {
+        pSets[i] = to_handle<VkDescriptorSet>(handles[i]);
+    }
     return VK_SUCCESS;
 }
 
