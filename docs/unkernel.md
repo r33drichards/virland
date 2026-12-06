@@ -3,12 +3,24 @@
 Virland can open NixOS Wayland apps in separate macOS windows. The guest
 includes a foot terminal, Chromium, `htop`, and a Computer Use MCP server.
 
-## Try it
+## Install
 
-Use an Apple Silicon Mac with the Xcode command-line tools, Node.js 24 or
-newer, and Nix configured with an `aarch64-linux` builder. The first build
-downloads the Linux packages and writes a multi-gigabyte ext4 image. The
-launcher uses the existing image on later runs.
+Use an Apple Silicon Mac with Nix configured with an `aarch64-linux` builder.
+The flake packages the CLI, native Mac app, Node dependencies, and NixOS
+guest image. The first build downloads Linux packages and writes a
+multi-gigabyte ext4 image.
+
+```sh
+nix profile add github:r33drichards/virland#virland
+virland list
+```
+
+Use `nix run github:r33drichards/virland#virland -- list --json` to run
+the CLI directly from the flake.
+
+## Launch from a checkout
+
+The source launcher uses the Xcode command-line tools and Node.js 24 or newer.
 
 ```sh
 scripts/start-unkernel.sh
@@ -42,16 +54,15 @@ Every host listener binds to `127.0.0.1`.
 
 ## Manage instances from the Mac
 
-`scripts/virland` manages named guests. Create an instance, boot it, and
-run a command inside it.
+Create an instance, boot it, and run a command inside it.
 
 ```sh
-scripts/virland create work
-scripts/virland start work
-scripts/virland list
-scripts/virland inspect work
-scripts/virland exec work -- htop --version
-scripts/virland exec work -t
+virland create work
+virland start work
+virland list
+virland inspect work
+virland exec work -- htop --version
+virland exec work -t
 ```
 
 `create` assigns an available MCP port and saves the settings. Each instance
@@ -66,25 +77,25 @@ exit status. It streams piped input and keeps stdout and stderr separate.
 root and `--cwd` to set the working directory.
 
 ```sh
-scripts/virland stop work
-scripts/virland update work --cpus 2 --memory-mib 2048 --forward 18100:3000
-scripts/virland start work
+virland stop work
+virland update work --cpus 2 --memory-mib 2048 --forward 18100:3000
+virland start work
 ```
 
 Update settings while the instance is stopped. A new list of `--forward`
 arguments replaces its previous forwards. Pass `--clear-forwards` to remove
 them. Use `--mcp-port` to choose a specific MCP port.
 
-`scripts/virland delete work` shuts down the instance and moves its directory
-to `.state/unkernel/deleted/`. The command prints the archive path. To recover
-it when the name is free, move the archived directory back to
-`.state/unkernel/instances/work/`.
+`virland delete work` shuts down the instance and moves its directory to
+`deleted/` inside the state directory. To recover it when the name is free,
+move the printed archive path back to `instances/work/` in that directory.
 
-The CLI stores each managed instance under `.state/unkernel/instances/NAME/`.
-It sends management requests over a private Unix socket in that directory and
-uses Unkernel's vsock terminal service for guest commands. The
-`start-unkernel.sh` launcher uses its own single-guest disk in
-`.state/unkernel/`.
+The installed CLI keeps its state at `~/.local/state/virland`, or under
+`$XDG_STATE_HOME/virland` when set. The source CLI at `scripts/virland`
+defaults to `.state/unkernel` in the checkout. Set `VIRLAND_STATE_DIR` to
+use a specific state directory with either CLI. Each managed instance in
+`instances/NAME/` has a private Unix socket for lifecycle requests and
+uses Unkernel's vsock terminal service for guest commands.
 
 ### Full desktop
 
@@ -114,13 +125,12 @@ foot / Chromium -> Wayland -> wlandr --vsock--> wland in Node
 systemd -> Computer Use MCP :8080 <--- vsock <--- 127.0.0.1:18081
 ```
 
-**Boot.** The launcher pins the Unkernel SDK at `0.3.0-261202-b033dc7`.
-Node starts its Linux kernel from
-`guest/unkernel/node_modules/unkernel/dist/unkernel.wasm` with four guest
+**Boot.** The launcher pins the Unkernel SDK at `0.3.0-261202-b033dc7` and
+starts its Linux kernel from `unkernel.wasm`. The default guest has four
 CPUs and 3 GiB of memory. The SDK's bundled initramfs mounts
-`build/unkernel/computer-use-image/computer-use.ext4` as the read-only
-`kwroot` disk. A small boot script sets up Unkernel's networking and enters
-NixOS stage 2. The guest uses Unkernel's host DNS forwarder at `10.0.2.3`.
+`computer-use.ext4` from the flake as the read-only `kwroot` disk. A
+small boot script sets up Unkernel's networking and enters NixOS stage 2.
+The guest uses Unkernel's host DNS forwarder at `10.0.2.3`.
 
 **Windows.** A guest systemd service starts the wland relay and the Computer
 Use browser and command servers. In rootless mode, foot and Chromium connect
@@ -140,12 +150,11 @@ port 8080 calls the browser and shell tools on guest loopback. Browser commands
 drive the same Chromium profile through its loopback DevTools connection.
 The Node launcher connects each Mac TCP listener to its guest port over vsock.
 
-**State.** Both modes use the writable
-`.state/unkernel/nixos-computer-use-data.img` in this checkout. It holds the
-guest's writable overlay, including Chromium's profile and MCP session state
-under `/var/lib/computer-use`. The systemd services see that directory at
-`/data`. The host locks the disk while the guest is running. Rebuilding the
-root image reuses the same data disk on the next launch.
+**State.** Each instance has a writable `nixos-computer-use-data.img` in
+its state directory. It holds the guest overlay, including Chromium's profile
+and MCP session state under `/var/lib/computer-use`. The systemd services see
+that directory at `/data`. The host locks the disk while the guest is running.
+Installing an updated flake reuses the disk when you next start the instance.
 
 **Rendering.** Unkernel can expose software Wayland buffers as shared views
 to the Node compositor. The RGBA composition and the pipe to the macOS host
@@ -154,21 +163,17 @@ DMA-BUF/Metal transport.
 
 ## Rebuild and reuse the guest
 
-```sh
-scripts/build-unkernel-image.sh
-```
-
-The build stages the pinned Computer Use revision in `build/unkernel`,
-applies the browser patch, and builds the NixOS closure into a new ext4
-image. Use the `source` target to keep a generated checkout and get its
-flake path. It exposes `nixosModules.default` for native services and
-`nixosModules.docker` for the separate Docker deployment.
+The root flake fetches the pinned Computer Use source, applies the browser
+patch, and builds the NixOS closure into an ext4 image. It exposes
+`nixosModules.default` for native services and `nixosModules.docker` for
+the separate Docker deployment. Build either artifact from a checkout.
 
 ```sh
-scripts/build-unkernel-image.sh source
-scripts/build-unkernel-image.sh imageStream
+nix build .#unkernelImage
+nix build .#packages.aarch64-linux.imageStream
 ```
 
-The Docker target builds a Linux image stream at
-`build/unkernel/computer-use-docker`. The desktop launcher logs guest startup
-and port forwarding to `build/unkernel/guest.log`.
+The source launcher uses `scripts/build-unkernel-image.sh` to link the
+image into `build/unkernel`. It logs guest startup and port forwarding
+to `build/unkernel/guest.log`. Managed instances log to `guest.log` in
+their own directories.

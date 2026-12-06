@@ -1,19 +1,21 @@
 {
   "nodes": {
-    "desktop": {
-      "inputs": {
-        "mcp-exec": "mcp-exec",
-        "nixpkgs": "nixpkgs"
-      },
+    "computer-use": {
+      "flake": false,
       "locked": {
-        "path": "../../images/browser",
-        "type": "path"
+        "lastModified": 1796010945,
+        "narHash": "sha256-YYcm9I+BKTvpWtmFzgp47F1XYqA7WZq4RVyWrBre6PU=",
+        "owner": "r33drichards",
+        "repo": "computer-use",
+        "rev": "bebeebc518461fac4f0fa89186f2c724c02d64dc",
+        "type": "github"
       },
       "original": {
-        "path": "../../images/browser",
-        "type": "path"
-      },
-      "parent": []
+        "owner": "r33drichards",
+        "repo": "computer-use",
+        "rev": "bebeebc518461fac4f0fa89186f2c724c02d64dc",
+        "type": "github"
+      }
     },
     "flake-utils": {
       "inputs": {
@@ -53,7 +55,7 @@
     "mcpjs": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs_2",
+        "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay"
       },
       "locked": {
@@ -73,22 +75,6 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1790578696,
-        "narHash": "sha256-ZoxIApko70jCdbH3l20HWXOBaT2HZd87orzd2yJ9dVE=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "7a0f122f5090cf4c2ade2a13a0e229d4e19ba71f",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixos-unstable",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
-    "nixpkgs_2": {
-      "locked": {
         "lastModified": 1744098102,
         "narHash": "sha256-tzCdyIJj9AjysC3OuKA+tMD/kDEDAF9mICPDU7ix0JA=",
         "owner": "NixOS",
@@ -103,14 +89,28 @@
         "type": "github"
       }
     },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1790578696,
+        "narHash": "sha256-ZoxIApko70jCdbH3l20HWXOBaT2HZd87orzd2yJ9dVE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "7a0f122f5090cf4c2ade2a13a0e229d4e19ba71f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "7a0f122f5090cf4c2ade2a13a0e229d4e19ba71f",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
-        "desktop": "desktop",
+        "computer-use": "computer-use",
+        "mcp-exec": "mcp-exec",
         "mcpjs": "mcpjs",
-        "nixpkgs": [
-          "desktop",
-          "nixpkgs"
-        ]
+        "nixpkgs": "nixpkgs_2"
       }
     },
     "rust-overlay": {

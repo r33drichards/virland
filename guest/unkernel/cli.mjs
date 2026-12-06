@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -12,9 +13,14 @@ import { connectControl, controlSocket, messages, sendMessage } from './control.
 import { defaults, mappings, parseOptions } from './options.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
-const stateRoot = resolve(process.env.VIRLAND_STATE_DIR || join(repo, '.state/unkernel'));
 const build = join(repo, 'build/unkernel');
-const app = join(build, 'Virland Unkernel.app');
+const installed = Boolean(process.env.VIRLAND_APP && process.env.VIRLAND_GUEST_IMAGE);
+const defaultState = installed
+  ? join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'virland')
+  : join(repo, '.state/unkernel');
+const stateRoot = resolve(process.env.VIRLAND_STATE_DIR || defaultState);
+const app = process.env.VIRLAND_APP || join(build, 'Virland Unkernel.app');
+const guestImage = process.env.VIRLAND_GUEST_IMAGE || join(build, 'computer-use-image/computer-use.ext4');
 const binary = join(app, 'Contents/MacOS/virland-unkernel-host');
 const prepareScript = join(repo, 'scripts/start-unkernel.sh');
 const guestScript = fileURLToPath(new URL('./guest.mjs', import.meta.url));
@@ -192,8 +198,7 @@ function cliOptions(options) {
 
 async function startProcess(config) {
   const directory = join(stateRoot, instancePath(config.name));
-  const argv = [process.execPath, guestScript, join(build, 'computer-use-image/computer-use.ext4'),
-    directory, ...cliOptions(config)];
+  const argv = [process.execPath, guestScript, guestImage, directory, ...cliOptions(config)];
   const log = join(directory, 'guest.log');
   if (config.headless) {
     const file = await open(log, 'a');
@@ -218,9 +223,11 @@ async function start(name) {
     for (const [port] of mappings(config)) {
       if (!await portAvailable(port)) throw new Error(`Host port ${port} is already in use`);
     }
-    const buildProcess = spawn(prepareScript, ['--prepare'], { cwd: repo, stdio: 'inherit' });
-    const [code] = await once(buildProcess, 'exit');
-    if (code !== 0) throw new Error('Could not prepare the Virland host and guest image');
+    if (!installed) {
+      const buildProcess = spawn(prepareScript, ['--prepare'], { cwd: repo, stdio: 'inherit' });
+      const [code] = await once(buildProcess, 'exit');
+      if (code !== 0) throw new Error('Could not prepare the Virland host and guest image');
+    }
     await startProcess(config);
     for (let attempt = 0; attempt < 50; attempt++) {
       if (await controlRequest(name, 'status')) return config;
@@ -377,14 +384,19 @@ async function main([command, ...args]) {
       await withRegistryLock(async () => {
         await loadConfig(name);
         await stop(name);
+        const directory = join(stateRoot, instancePath(name));
+        const hasDiskLock = existsSync(join(directory, 'data.lock'));
+        if (!installed && (hasDiskLock || command === 'delete')) {
+          await execute(prepareScript, ['--prepare-host'], { cwd: repo });
+        }
         if (command === 'stop') {
+          if (hasDiskLock) await execute(binary, ['--wait-for-guest-disk', directory]);
           console.log(`${name} stopped`);
           return;
         }
-        await execute(prepareScript, ['--prepare-host'], { cwd: repo });
         await mkdir('deleted', { recursive: true });
         const archive = join(stateRoot, 'deleted', `${name}-${randomUUID()}`);
-        await execute(binary, ['--archive-guest', join(stateRoot, instancePath(name)), archive]);
+        await execute(binary, ['--archive-guest', directory, archive]);
         console.log(`${name} deleted. State archived at ${archive}`);
       });
       break;

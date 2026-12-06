@@ -12,7 +12,7 @@ private struct GuestMessage: Decodable {
     let bytes: Int?
 }
 
-private func lockGuestDisk(_ directory: String) throws -> Int32 {
+private func lockGuestDisk(_ directory: String, wait: TimeInterval = 0) throws -> Int32 {
     let lockPath = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("data.lock").path
     let lock = open(lockPath, O_CREAT | O_RDWR, 0o600)
     guard lock >= 0 else {
@@ -20,8 +20,13 @@ private func lockGuestDisk(_ directory: String) throws -> Int32 {
             NSLocalizedDescriptionKey: "Could not open the guest data disk lock."
         ])
     }
-    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+    let deadline = ProcessInfo.processInfo.systemUptime + wait
+    while flock(lock, LOCK_EX | LOCK_NB) != 0 {
         let error = errno
+        if error == EWOULDBLOCK && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+            continue
+        }
         close(lock)
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [
             NSLocalizedDescriptionKey: "This guest data disk is already in use."
@@ -30,11 +35,15 @@ private func lockGuestDisk(_ directory: String) throws -> Int32 {
     return lock
 }
 
-private func archiveGuest(_ source: String, _ destination: String) -> Never {
+private func finishGuestShutdown(_ source: String, archive: String? = nil) -> Never {
     do {
-        let lock = try lockGuestDisk(source)
+        // The control socket can close just before the Node child exits
+        // and releases its inherited file descriptor.
+        let lock = try lockGuestDisk(source, wait: 8)
         defer { close(lock) }
-        try FileManager.default.moveItem(atPath: source, toPath: destination)
+        if let archive {
+            try FileManager.default.moveItem(atPath: source, toPath: archive)
+        }
     } catch {
         fputs(error.localizedDescription + "\n", stderr)
         exit(1)
@@ -372,7 +381,11 @@ if CommandLine.arguments.dropFirst().first == "--guest" {
 }
 if CommandLine.arguments.dropFirst().first == "--archive-guest" {
     guard CommandLine.arguments.count == 4 else { exit(2) }
-    archiveGuest(CommandLine.arguments[2], CommandLine.arguments[3])
+    finishGuestShutdown(CommandLine.arguments[2], archive: CommandLine.arguments[3])
+}
+if CommandLine.arguments.dropFirst().first == "--wait-for-guest-disk" {
+    guard CommandLine.arguments.count == 3 else { exit(2) }
+    finishGuestShutdown(CommandLine.arguments[2])
 }
 let application = NSApplication.shared
 private let delegate = UnkernelApp()
