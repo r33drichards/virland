@@ -19,6 +19,21 @@ full desktop environment.
 | Vulkan (vkcube, ANGLE/Chromium, GTK 4 Vulkan renderer, ...) | virland's guest Vulkan driver | the Mac's GPU, through Metal |
 | OpenGL / GLES (Mesa's virgl driver) | QEMU's virtio-gpu, copied into an IOSurface | the Mac's GPU, through ANGLE on Metal |
 
+## Unkernel on macOS
+
+The experimental [Unkernel launcher](docs/unkernel.md) boots an ARM64 NixOS
+guest with a WebAssembly Linux kernel. Its default mode opens guest Wayland
+apps in individual Virland windows, with a terminal at startup. It also provides
+the Computer Use MCP endpoint and loopback port forwards.
+
+On Apple Silicon with a Nix ARM64 Linux builder, install the CLI and list your
+instances.
+
+```sh
+nix profile add github:r33drichards/virland#virland
+virland list
+```
+
 ## Requirements
 
 - An Apple Silicon Mac with [UTM](https://mac.getutm.app) **5.0.8** installed in
