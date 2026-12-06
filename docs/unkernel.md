@@ -22,10 +22,11 @@ Python 3.10 or newer once the terminal is open.
 python3 guest/unkernel/computer-use/smoke.py --url http://127.0.0.1:18081/mcp
 ```
 
-The test leaves the **Computer Use Browser Smoke** tab open. You can also
-run `chromium https://example.com` in the guest terminal. Close individual
-apps with their window controls, or quit **Virland Unkernel** with Command-Q
-to shut the guest down.
+The test leaves the **Computer Use Browser Smoke** tab open. In the guest's
+**NixOS Terminal**, run `chromium` or `chromium https://example.com` to open
+a Chromium window. Use the Mac's **Window** menu to switch between apps.
+Close individual apps with their window controls, or quit **Virland
+Unkernel** with Command-Q to shut the guest down.
 
 The MCP URL is `http://127.0.0.1:18081/mcp`. The server uses Streamable HTTP.
 Override the local MCP port if you already have a session on 18081. Add
@@ -67,15 +68,18 @@ foot / Chromium -> Wayland -> wlandr --vsock--> wland in Node
 systemd -> Computer Use MCP :8080 <--- vsock <--- 127.0.0.1:18081
 ```
 
-**Boot.** Node starts the packaged `unkernel.wasm` Linux kernel with four
-guest CPUs and 3 GiB of memory. Its initramfs mounts
+**Boot.** The launcher pins the Unkernel SDK at `0.3.0-261202-b033dc7`.
+Node starts its Linux kernel from
+`guest/unkernel/node_modules/unkernel/dist/unkernel.wasm` with four guest
+CPUs and 3 GiB of memory. The SDK's bundled initramfs mounts
 `build/unkernel/computer-use-image/computer-use.ext4` as the read-only
 `kwroot` disk. A small boot script sets up Unkernel's networking and enters
 NixOS stage 2. The guest uses Unkernel's host DNS forwarder at `10.0.2.3`.
 
 **Windows.** A guest systemd service starts the wland relay and the Computer
 Use browser and command servers. In rootless mode, foot and Chromium connect
-as Wayland clients. The relay sends Wayland over vsock and refers to
+as Wayland clients. Chromium uses the compositor's frame, so its window
+controls come from AppKit. The relay sends Wayland over vsock and refers to
 guest shared-memory buffers by handle. On the Mac, Node maps those buffers
 through Unkernel's shared-memory API and uses wland to composite each Wayland
 toplevel. The Swift host creates one Virland `CompositorWindow` per toplevel,

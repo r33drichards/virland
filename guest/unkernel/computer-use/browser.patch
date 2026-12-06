@@ -91,38 +91,72 @@ index f4a8f3c..aa1163d 100644
 -EXEC_LOG_DIR="${EXEC_LOG_DIR:-$PROFILE_DIR/exec-logs}" bash "$EXEC_SERVER" &
 -pids+=($!)
 +start_tools
+diff --git a/images/browser/browser/files.js b/images/browser/browser/files.js
+index 59231e5..bc27eaf 100644
+--- a/images/browser/browser/files.js
++++ b/images/browser/browser/files.js
+@@ -278 +278 @@ export function createFiles({ dir, maxBytes = DEFAULT_MAX_BYTES, clipboard = nul
+-export function setDownloadDir(profileDir, dir) {
++export function setDownloadDir(profileDir, dir, { nativeFrame = false } = {}) {
+@@ -292,0 +293 @@ export function setDownloadDir(profileDir, dir) {
++  if (nativeFrame) section('browser').custom_chrome_frame = false;
 diff --git a/images/browser/browser/server.js b/images/browser/browser/server.js
-index c7bc3f3..2980430 100644
+index c7bc3f3..23bc4f2 100644
 --- a/images/browser/browser/server.js
 +++ b/images/browser/browser/server.js
-@@ -38,0 +39,2 @@ const PORT = Number(process.env.BROWSER_MCP_PORT || 8081);
+@@ -33 +33,3 @@ if (process.argv[2] === 'download-dir') {
+-  setDownloadDir(process.argv[3], process.argv[4]);
++  setDownloadDir(process.argv[3], process.argv[4], {
++    nativeFrame: process.env.COMPUTER_USE_ROOTLESS === '1',
++  });
+@@ -38,0 +41,2 @@ const PORT = Number(process.env.BROWSER_MCP_PORT || 8081);
 +const BIND_HOST = process.env.BROWSER_MCP_BIND_HOST || '::';
 +const ROOTLESS = process.env.COMPUTER_USE_ROOTLESS === '1';
-@@ -407 +409 @@ const TOOLS = [
+@@ -407 +411 @@ const TOOLS = [
 -  DESKTOP_TOOL,
 +  ...(ROOTLESS ? [] : [DESKTOP_TOOL]),
-@@ -415 +417,3 @@ async function callTool(name, args = {}) {
+@@ -415 +419,3 @@ async function callTool(name, args = {}) {
 -  if (name === DESKTOP_TOOL.name) return desktop(args);
 +  if (name === DESKTOP_TOOL.name) {
 +    return ROOTLESS ? text('desktop_execute requires the XFCE desktop mode', true) : desktop(args);
 +  }
-@@ -507 +511 @@ http
+@@ -507 +513 @@ http
 -  .listen(PORT, '::', () => console.log(`browser MCP listening on :${PORT}/mcp (CDP ${CDP_URL})`));
 +  .listen(PORT, BIND_HOST, () => console.log(`browser MCP listening on port ${PORT} (CDP ${CDP_URL})`));
 diff --git a/images/browser/browser/session-chromium.sh b/images/browser/browser/session-chromium.sh
-index 3d53a90..70aee9b 100644
+index 3d53a90..0dd0e1e 100644
 --- a/images/browser/browser/session-chromium.sh
 +++ b/images/browser/browser/session-chromium.sh
-@@ -48,0 +49 @@ maximise_browser_windows() {
-+  [ "${COMPUTER_USE_ROOTLESS:-0}" != 1 ] || return 0
-@@ -121,0 +123,4 @@ fi
+@@ -18,0 +19,17 @@ RUNTIME="${XDG_RUNTIME_DIR:-/tmp}"
++platform_flags=()
 +window_flags=(--start-maximized)
++ready_attempts=150
 +if [ "${COMPUTER_USE_ROOTLESS:-0}" = 1 ]; then
-+  window_flags=(--ozone-platform=wayland)
++  platform_flags=(--ozone-platform=wayland)
++  window_flags=()
++  ready_attempts=450
++  # An interactive launch should open a toplevel the Mac can bring forward.
++  # MCP's launches have no terminal and use its existing browser session.
++  if [ -t 0 ]; then
++    case "${1:-}" in
++      "") set -- --new-window about:blank ;;
++      -*) ;;
++      *) set -- --new-window "$@" ;;
++    esac
++  fi
 +fi
-@@ -138 +143 @@ nohup "$CHROMIUM_BIN" \
+@@ -48,0 +66 @@ maximise_browser_windows() {
++  [ "${COMPUTER_USE_ROOTLESS:-0}" != 1 ] || return 0
+@@ -87 +105 @@ if [ -n "$(browser_pids)" ]; then
+-  exec "$CHROMIUM_BIN" --no-sandbox --user-data-dir="$PROFILE_DIR" "$@"
++  exec "$CHROMIUM_BIN" --no-sandbox --user-data-dir="$PROFILE_DIR" "${platform_flags[@]}" "$@"
+@@ -138 +156,2 @@ nohup "$CHROMIUM_BIN" \
 -  --start-maximized \
++  "${platform_flags[@]}" \
 +  "${window_flags[@]}" \
+@@ -143 +162 @@ disown
+-for _ in $(seq 1 150); do
++for _ in $(seq 1 "$ready_attempts"); do
 diff --git a/images/browser/flake.nix b/images/browser/flake.nix
 index a32b5e3..1a15a9f 100644
 --- a/images/browser/flake.nix

@@ -84,6 +84,7 @@ private final class UnkernelApp: NSObject, NSApplicationDelegate, NSWindowDelega
         self.device = device
         startup.title = "Virland Unkernel"
         startup.isReleasedWhenClosed = false
+        startup.isExcludedFromWindowsMenu = true
         startup.delegate = self
         status.alignment = .center
         status.translatesAutoresizingMaskIntoConstraints = false
@@ -101,6 +102,14 @@ private final class UnkernelApp: NSObject, NSApplicationDelegate, NSWindowDelega
         item.submenu?.addItem(withTitle: "Quit Virland", action: #selector(NSApplication.terminate(_:)),
                               keyEquivalent: "q")
         menu.addItem(item)
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(.separator())
+        windowItem.submenu = windowMenu
+        menu.addItem(windowItem)
+        NSApp.windowsMenu = windowMenu
         NSApp.mainMenu = menu
         startup.center()
         startup.makeKeyAndOrderFront(nil)
