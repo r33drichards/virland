@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,59 +11,29 @@ import {
 } from 'unkernel/node';
 import { ROLE_POPUP, ROLE_SUBSURFACE } from 'wland/engine';
 import { createHeadless } from 'wland/headless';
+import { listenControl } from './control.mjs';
+import { mappings, parseOptions } from './options.mjs';
 
-const [distro, stateDirectory, ...arguments_] = process.argv.slice(2);
+const [imagePath, statePath, ...arguments_] = process.argv.slice(2);
+const managed = arguments_[0] === '--managed';
+const distro = imagePath && resolve(imagePath);
+const stateDirectory = statePath && resolve(statePath);
 const cancellation = new AbortController();
 const { signal } = cancellation;
-const input = createInterface({ input: process.stdin });
-const closing = new Promise(resolve => {
-  function close() {
-    cancellation.abort();
-    resolve();
-  }
-  input.once('close', close);
-  process.once('SIGTERM', close);
-  process.once('SIGINT', close);
-  process.stdout.once('error', close);
-});
+const stop = () => cancellation.abort();
+const closing = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+process.once('SIGTERM', stop);
+process.once('SIGINT', stop);
+process.stdout.once('error', stop);
 
+let input;
+let showFrames = true;
 function send(header, pixels) {
+  if (!showFrames) return;
   process.stdout.cork();
   process.stdout.write(JSON.stringify(header) + '\n');
   if (pixels) process.stdout.write(pixels);
   process.stdout.uncork();
-}
-
-function port(value) {
-  if (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535) {
-    throw new Error('Expected a TCP port between 1 and 65535');
-  }
-  return Number(value);
-}
-
-function parseOptions(args) {
-  let desktopMode = false;
-  let mcp = 18081;
-  const forwards = [];
-  for (let i = 0; i < args.length; i++) {
-    const option = args[i];
-    if (option === '--desktop') {
-      desktopMode = true;
-    } else if (option === '--mcp-port') {
-      mcp = port(args[++i]);
-    } else if (option === '--forward') {
-      const pair = /^(\d+):(\d+)$/.exec(args[++i]);
-      if (!pair) throw new Error('Use --forward HOST_PORT:GUEST_PORT');
-      forwards.push([port(pair[1]), port(pair[2])]);
-    } else {
-      throw new Error(`Unknown option: ${option}`);
-    }
-  }
-  const mappings = [[mcp, 8080], ...forwards];
-  if (new Set(mappings.map(([host]) => host)).size !== mappings.length) {
-    throw new Error('Each forwarded host port must be unique');
-  }
-  return { mappings, desktopMode };
 }
 
 async function dataDisk() {
@@ -161,13 +131,31 @@ function handleInput(desktop, event, frames) {
 let vm;
 let desktop;
 let frameTimer;
+let closeControl;
 try {
-  const { mappings, desktopMode } = parseOptions(arguments_);
+  const options = parseOptions(managed ? arguments_.slice(1) : arguments_);
+  const { desktop: desktopMode, headless, memoryMiB, cpus } = options;
+  showFrames = !headless;
   if (!distro || !existsSync(distro) || !stateDirectory) {
     throw new Error('Start the guest with scripts/start-unkernel.sh');
   }
   process.umask(0o077);
   process.env.UNKERNEL_CACHE_DIR ??= join(stateDirectory, 'distros');
+  if (showFrames) {
+    input = createInterface({ input: process.stdin });
+    input.once('close', stop);
+  }
+  let phase = 'starting';
+  if (managed) {
+    // A relative socket path fits the macOS Unix socket limit even when
+    // the checkout or the state directory has a long absolute path.
+    process.chdir(stateDirectory);
+    closeControl = await listenControl({
+      status: () => ({ phase: signal.aborted ? 'stopping' : phase, options }),
+      getVm: () => vm,
+      stop,
+    });
+  }
   send({ type: 'status', message: 'Starting NixOS…' });
   const disk = await dataDisk();
   const bootOption = desktopMode
@@ -180,8 +168,8 @@ try {
     distro,
     signal,
     shm: true,
-    memoryMiB: 3072,
-    cpus: 4,
+    memoryMiB,
+    cpus,
     worker: true,
     disks: [{ kind: 'file', path: disk }],
     net: { kind: 'net', backend: { kind: 'direct' } },
@@ -205,16 +193,17 @@ try {
       close: file => void file.close(),
     },
     onEvent(event) {
-      if (event.type === 'commit' || event.type === 'position') {
+      if (showFrames && (event.type === 'commit' || event.type === 'position')) {
         pendingFrames.add(`c${event.conn}s${event.root || event.surface}`);
       }
     },
     onWindowsChange() { windowsChanged = true; },
   });
-  input.on('line', line => handleInput(desktop, JSON.parse(line), frames));
+  input?.on('line', line => handleInput(desktop, JSON.parse(line), frames));
 
-  await forwardPorts(vm, mappings);
-  frameTimer = setInterval(() => {
+  await forwardPorts(vm, mappings(options));
+  const name = managed ? basename(stateDirectory) + ' · ' : '';
+  if (showFrames) frameTimer = setInterval(() => {
     if (signal.aborted || process.stdout.writableNeedDrain) return;
     if (windowsChanged) {
       const keys = new Set(desktop.windows().map(window => window.key));
@@ -237,11 +226,16 @@ try {
       if (!width || !height || width > 3000 || height > 3000) continue;
       if (!frames.has(key)) process.stderr.write(`Mapped ${window.appId || 'Wayland app'} as ${key}\n`);
       frames.set(key, { ...compositionOffset(desktop, window), width, height });
-      const title = desktopMode ? 'Computer Use · NixOS' : (window.title || window.appId || 'Linux app');
+      const title = name + (desktopMode ? 'Computer Use · NixOS' : (window.title || window.appId || 'Linux app'));
       send({ type: 'frame', window: key, title, width, height, bytes: data.byteLength }, data);
       break;
     }
   }, 33);
+  if (managed) {
+    const check = await vm.exec('/run/current-system/sw/bin/true', [], { user: 'root', cwd: '/', timeout: 90_000, signal });
+    if (check.exitCode !== 0) throw new Error('NixOS did not finish booting');
+    phase = 'running';
+  }
 
   const result = await Promise.race([vm.exited, closing]);
   if (!signal.aborted) {
@@ -250,7 +244,9 @@ try {
   }
 } catch (error) {
   if (!signal.aborted) {
-    send({ type: 'error', message: String(error.message ?? error).slice(-1200) });
+    const message = String(error.message ?? error).slice(-1200);
+    process.stderr.write(message + '\n');
+    send({ type: 'error', message });
     process.exitCode = 1;
   }
 } finally {
@@ -262,7 +258,8 @@ try {
     await Promise.race([vm.exited, delay(6000, undefined, { ref: false })]);
     await vm.stop();
   }
-  cancellation.abort();
-  input.close();
+  stop();
+  input?.close();
   process.stdin.pause();
+  await closeControl?.();
 }

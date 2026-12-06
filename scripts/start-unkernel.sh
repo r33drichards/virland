@@ -5,6 +5,10 @@ if [[ ${1:-} == --help ]]; then
     printf 'Usage: %s [--desktop] [--mcp-port PORT] [--forward HOST_PORT:GUEST_PORT]...\n' "$0"
     exit
 fi
+preparation=''
+case "${1:-}" in
+    --prepare|--prepare-host) preparation=$1; shift ;;
+esac
 if [[ $(uname -sm) != 'Darwin arm64' ]]; then
     printf 'The Unkernel desktop launcher requires an Apple Silicon Mac.\n' >&2
     exit 1
@@ -23,17 +27,23 @@ app="$build/Virland Unkernel.app"
 binary="$app/Contents/MacOS/virland-unkernel-host"
 host="$root/host/Sources"
 
-if [[ ! -r "$image" ]]; then "$root/scripts/build-unkernel-image.sh"; fi
-if ! cmp -s "$runtime/package-lock.json" "$runtime/node_modules/.virland-lock.json"; then
-    npm ci --prefix "$runtime" --ignore-scripts --no-audit --no-fund
-    cp "$runtime/package-lock.json" "$runtime/node_modules/.virland-lock.json"
+if [[ "$preparation" != --prepare-host ]]; then
+    if [[ ! -r "$image" ]]; then "$root/scripts/build-unkernel-image.sh"; fi
+    if ! cmp -s "$runtime/package-lock.json" "$runtime/node_modules/.virland-lock.json"; then
+        npm ci --prefix "$runtime" --ignore-scripts --no-audit --no-fund
+        cp "$runtime/package-lock.json" "$runtime/node_modules/.virland-lock.json"
+    fi
 fi
 
 umask 077
-mkdir -p "$state" "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS"
 sources=("$host/UnkernelHost/main.swift" "$host/VgpuHost/CompositorWindow.swift" "$host/VgpuHost/KeyMap.swift")
 if [[ ! -x "$binary" || ${sources[0]} -nt "$binary" || ${sources[1]} -nt "$binary" || ${sources[2]} -nt "$binary" ]]; then
-    swiftc -O "${sources[@]}" -o "$binary"
+    temporary=$(mktemp "$app/Contents/MacOS/.host.XXXXXXXX")
+    trap 'rm -f "$temporary"' EXIT
+    swiftc -O "${sources[@]}" -o "$temporary"
+    chmod u+x "$temporary"
+    mv -f "$temporary" "$binary"
 fi
 
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -50,4 +60,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+if [[ -n "$preparation" ]]; then exit; fi
+mkdir -p "$state"
 open --stderr "$build/guest.log" "$app" --args "$node" "$runtime/guest.mjs" "$image" "$state" "$@"

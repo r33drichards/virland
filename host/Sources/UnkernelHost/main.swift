@@ -12,6 +12,36 @@ private struct GuestMessage: Decodable {
     let bytes: Int?
 }
 
+private func lockGuestDisk(_ directory: String) throws -> Int32 {
+    let lockPath = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("data.lock").path
+    let lock = open(lockPath, O_CREAT | O_RDWR, 0o600)
+    guard lock >= 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+            NSLocalizedDescriptionKey: "Could not open the guest data disk lock."
+        ])
+    }
+    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+        let error = errno
+        close(lock)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [
+            NSLocalizedDescriptionKey: "This guest data disk is already in use."
+        ])
+    }
+    return lock
+}
+
+private func archiveGuest(_ source: String, _ destination: String) -> Never {
+    do {
+        let lock = try lockGuestDisk(source)
+        defer { close(lock) }
+        try FileManager.default.moveItem(atPath: source, toPath: destination)
+    } catch {
+        fputs(error.localizedDescription + "\n", stderr)
+        exit(1)
+    }
+    exit(0)
+}
+
 private func runGuest(_ arguments: [String]) -> Never {
     func fail(_ message: String) -> Never {
         let data = try! JSONSerialization.data(withJSONObject: ["type": "error", "message": message])
@@ -20,10 +50,8 @@ private func runGuest(_ arguments: [String]) -> Never {
     }
 
     guard arguments.count >= 4 else { fail("Missing Node, guest script, image, or state path.") }
-    let state = URL(fileURLWithPath: arguments[3], isDirectory: true)
-    let lock = open(state.appendingPathComponent("data.lock").path, O_CREAT | O_RDWR, 0o600)
-    guard lock >= 0 else { fail("Could not open the guest data disk lock.") }
-    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { fail("This guest data disk is already in use.") }
+    do { _ = try lockGuestDisk(arguments[3]) }
+    catch { fail(error.localizedDescription) }
 
     // Keep the file descriptor open across exec. The lock lasts as long as
     // the Node process that owns the disk, even after the window closes.
@@ -60,6 +88,7 @@ private final class UnkernelApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private let commands = Pipe()
     private let guest = Process()
     private let desktopMode = CommandLine.arguments.dropFirst(5).contains("--desktop")
+    private let managed = CommandLine.arguments.dropFirst(5).first == "--managed"
     private let startup = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 150),
                                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
     private let status = NSTextField(wrappingLabelWithString: "Starting NixOS…")
@@ -251,8 +280,11 @@ private final class UnkernelApp: NSObject, NSApplicationDelegate, NSWindowDelega
     private func guestExited(_ code: Int32) {
         if terminating {
             NSApp.reply(toApplicationShouldTerminate: true)
-        } else if !showedError, code != 0 {
-            showError("The Unkernel host exited with status \(code). See build/unkernel/guest.log.")
+        } else if code == 0 {
+            NSApp.terminate(nil)
+        } else if !showedError {
+            let log = managed ? CommandLine.arguments[4] + "/guest.log" : "build/unkernel/guest.log"
+            showError("The Unkernel host exited with status \(code). See \(log).")
         }
     }
 
@@ -337,6 +369,10 @@ private final class UnkernelApp: NSObject, NSApplicationDelegate, NSWindowDelega
 signal(SIGPIPE, SIG_IGN)
 if CommandLine.arguments.dropFirst().first == "--guest" {
     runGuest(Array(CommandLine.arguments.dropFirst(2)))
+}
+if CommandLine.arguments.dropFirst().first == "--archive-guest" {
+    guard CommandLine.arguments.count == 4 else { exit(2) }
+    archiveGuest(CommandLine.arguments[2], CommandLine.arguments[3])
 }
 let application = NSApplication.shared
 private let delegate = UnkernelApp()

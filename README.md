@@ -24,7 +24,8 @@ full desktop environment.
 The experimental [Unkernel launcher](docs/unkernel.md) boots an ARM64 NixOS
 guest with a WebAssembly Linux kernel. Its default mode opens guest Wayland
 apps in individual Virland windows, with a terminal at startup. It also provides
-the Computer Use MCP endpoint and loopback port forwards.
+the Computer Use MCP endpoint and loopback port forwards. Use `scripts/virland`
+to manage named guests and run commands in them.
 
 ## Requirements
 

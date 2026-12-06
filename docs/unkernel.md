@@ -40,6 +40,52 @@ That example forwards Mac port 18083 to the guest MCP on 8080 and Mac port
 18084 to guest port 3000. The guest service listens on guest loopback.
 Every host listener binds to `127.0.0.1`.
 
+## Manage instances from the Mac
+
+`scripts/virland` manages named guests. Create an instance, boot it, and
+run a command inside it.
+
+```sh
+scripts/virland create work
+scripts/virland start work
+scripts/virland list
+scripts/virland inspect work
+scripts/virland exec work -- htop --version
+scripts/virland exec work -t
+```
+
+`create` assigns an available MCP port and saves the settings. Each instance
+gets its own writable disk on first boot. A guest shows native windows by
+default. Pass `--headless` to `create` to run its services without displaying
+those windows. Use `list --json` or `inspect` to look up endpoints and state
+paths programmatically.
+
+`exec` runs as the guest's `computer-use` account and returns the command's
+exit status. It streams piped input and keeps stdout and stderr separate.
+`-t` starts an interactive terminal. Pass `--user root` to run as guest
+root and `--cwd` to set the working directory.
+
+```sh
+scripts/virland stop work
+scripts/virland update work --cpus 2 --memory-mib 2048 --forward 18100:3000
+scripts/virland start work
+```
+
+Update settings while the instance is stopped. A new list of `--forward`
+arguments replaces its previous forwards. Pass `--clear-forwards` to remove
+them. Use `--mcp-port` to choose a specific MCP port.
+
+`scripts/virland delete work` shuts down the instance and moves its directory
+to `.state/unkernel/deleted/`. The command prints the archive path. To recover
+it when the name is free, move the archived directory back to
+`.state/unkernel/instances/work/`.
+
+The CLI stores each managed instance under `.state/unkernel/instances/NAME/`.
+It sends management requests over a private Unix socket in that directory and
+uses Unkernel's vsock terminal service for guest commands. The
+`start-unkernel.sh` launcher uses its own single-guest disk in
+`.state/unkernel/`.
+
 ### Full desktop
 
 Use `--desktop` for a single XFCE desktop window and the X11
