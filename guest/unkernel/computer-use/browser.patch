@@ -1,0 +1,194 @@
+diff --git a/images/browser/browser/entrypoint.sh b/images/browser/browser/entrypoint.sh
+index f4a8f3c..aa1163d 100644
+--- a/images/browser/browser/entrypoint.sh
++++ b/images/browser/browser/entrypoint.sh
+@@ -34 +34 @@ fi
+-WEBSOCKIFY_BIND=127.0.0.1
++default_websockify_bind=127.0.0.1
+@@ -37 +37 @@ if [ "$SESSION_MODE" = 1 ]; then
+-  WEBSOCKIFY_BIND=0.0.0.0
++  default_websockify_bind=0.0.0.0
+@@ -39,0 +40,2 @@ fi
++WEBSOCKIFY_BIND="${WEBSOCKIFY_BIND:-$default_websockify_bind}"
++XWAYLAND_BIN="${XWAYLAND_BIN:-}"
+@@ -48 +50 @@ export DISPLAY=:99
+-export XDG_RUNTIME_DIR=/tmp/runtime
++export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime}"
+@@ -94,3 +96,9 @@ cd "$HOME"
+-export XDG_CURRENT_DESKTOP=XFCE
+-export XDG_SESSION_TYPE=x11
+-export GDK_BACKEND=x11
++if [ "${COMPUTER_USE_ROOTLESS:-0}" = 1 ]; then
++  unset DISPLAY
++  export XDG_SESSION_TYPE=wayland
++  export GDK_BACKEND=wayland
++else
++  export XDG_CURRENT_DESKTOP=XFCE
++  export XDG_SESSION_TYPE=x11
++  export GDK_BACKEND=x11
++fi
+@@ -172,0 +181,26 @@ trap 'cleanup; exit 143' TERM INT
++start_session_bus() {
++  rm -f "$XDG_RUNTIME_DIR/bus"
++  dbus-daemon --config-file="$DBUS_SESSION_CONF" --address="$DBUS_SESSION_BUS_ADDRESS" \
++    --nofork --nopidfile &
++  pids+=($!)
++  for _ in $(seq 1 50); do
++    [ -S "$XDG_RUNTIME_DIR/bus" ] && break
++    sleep 0.1
++  done
++}
++
++start_tools() {
++  browser-mcp &
++  pids+=($!)
++  EXEC_LOG_DIR="${EXEC_LOG_DIR:-$PROFILE_DIR/exec-logs}" bash "$EXEC_SERVER" &
++  pids+=($!)
++}
++
++if [ "${COMPUTER_USE_ROOTLESS:-0}" = 1 ]; then
++  start_session_bus
++  foot --title='NixOS Terminal' --term=xterm-256color "$SHELL" -i &
++  start_tools
++  wait -n "${pids[@]}"
++  exit
++fi
++
+@@ -183,3 +217,8 @@ trap 'cleanup; exit 143' TERM INT
+-Xvnc :99 -geometry "${SCREEN_W}x${SCREEN_H}" -depth "$SCREEN_D" -nolisten tcp -ac \
+-  -rfbport 5900 -localhost -UseIPv6=0 -SecurityTypes None -AlwaysShared \
+-  -AcceptSetDesktopSize -SendPrimary=0 &
++if [ -n "$XWAYLAND_BIN" ]; then
++  "$XWAYLAND_BIN" :99 -shm -geometry "${SCREEN_W}x${SCREEN_H}" -noreset -nolisten tcp -ac &
++  unset WAYLAND_DISPLAY
++else
++  Xvnc :99 -geometry "${SCREEN_W}x${SCREEN_H}" -depth "$SCREEN_D" -nolisten tcp -ac \
++    -rfbport 5900 -localhost -UseIPv6=0 -SecurityTypes None -AlwaysShared \
++    -AcceptSetDesktopSize -SendPrimary=0 &
++fi
+@@ -198,8 +237 @@ xset s off s noblank 2>/dev/null || true
+-rm -f "$XDG_RUNTIME_DIR/bus"
+-dbus-daemon --config-file="$DBUS_SESSION_CONF" --address="$DBUS_SESSION_BUS_ADDRESS" \
+-  --nofork --nopidfile &
+-pids+=($!)
+-for _ in $(seq 1 50); do
+-  [ -S "$XDG_RUNTIME_DIR/bus" ] && break
+-  sleep 0.1
+-done
++start_session_bus
+@@ -294,2 +326,4 @@ keep_running watch_screen_size
+-websockify --web "$NOVNC_WEB" "$WEBSOCKIFY_BIND:6080" 127.0.0.1:5900 &
+-pids+=($!)
++if [ -z "$XWAYLAND_BIN" ]; then
++  websockify --web "$NOVNC_WEB" "$WEBSOCKIFY_BIND:6080" 127.0.0.1:5900 &
++  pids+=($!)
++fi
+@@ -304,3 +337,0 @@ fi
+-browser-mcp &
+-pids+=($!)
+-
+@@ -308,2 +339 @@ pids+=($!)
+-EXEC_LOG_DIR="${EXEC_LOG_DIR:-$PROFILE_DIR/exec-logs}" bash "$EXEC_SERVER" &
+-pids+=($!)
++start_tools
+diff --git a/images/browser/browser/server.js b/images/browser/browser/server.js
+index c7bc3f3..2980430 100644
+--- a/images/browser/browser/server.js
++++ b/images/browser/browser/server.js
+@@ -38,0 +39,2 @@ const PORT = Number(process.env.BROWSER_MCP_PORT || 8081);
++const BIND_HOST = process.env.BROWSER_MCP_BIND_HOST || '::';
++const ROOTLESS = process.env.COMPUTER_USE_ROOTLESS === '1';
+@@ -407 +409 @@ const TOOLS = [
+-  DESKTOP_TOOL,
++  ...(ROOTLESS ? [] : [DESKTOP_TOOL]),
+@@ -415 +417,3 @@ async function callTool(name, args = {}) {
+-  if (name === DESKTOP_TOOL.name) return desktop(args);
++  if (name === DESKTOP_TOOL.name) {
++    return ROOTLESS ? text('desktop_execute requires the XFCE desktop mode', true) : desktop(args);
++  }
+@@ -507 +511 @@ http
+-  .listen(PORT, '::', () => console.log(`browser MCP listening on :${PORT}/mcp (CDP ${CDP_URL})`));
++  .listen(PORT, BIND_HOST, () => console.log(`browser MCP listening on port ${PORT} (CDP ${CDP_URL})`));
+diff --git a/images/browser/browser/session-chromium.sh b/images/browser/browser/session-chromium.sh
+index 3d53a90..70aee9b 100644
+--- a/images/browser/browser/session-chromium.sh
++++ b/images/browser/browser/session-chromium.sh
+@@ -48,0 +49 @@ maximise_browser_windows() {
++  [ "${COMPUTER_USE_ROOTLESS:-0}" != 1 ] || return 0
+@@ -121,0 +123,4 @@ fi
++window_flags=(--start-maximized)
++if [ "${COMPUTER_USE_ROOTLESS:-0}" = 1 ]; then
++  window_flags=(--ozone-platform=wayland)
++fi
+@@ -138 +143 @@ nohup "$CHROMIUM_BIN" \
+-  --start-maximized \
++  "${window_flags[@]}" \
+diff --git a/images/browser/flake.nix b/images/browser/flake.nix
+index a32b5e3..1a15a9f 100644
+--- a/images/browser/flake.nix
++++ b/images/browser/flake.nix
+@@ -24,0 +25 @@
++          libnut = pkgs.callPackage ./libnut.nix { };
+@@ -39,5 +40,3 @@
+-            # native addon that npm delivers already built, for x86_64 only,
+-            # against the system's libX11 and libXtst: point it at Nix's. On
+-            # another architecture it cannot load, and the tool says so. The
+-            # builds for other systems and clipboardy's own copy of xsel
+-            # (the image has a working one on PATH) are dropped.
++            # native addon linked against X11 and Xtst. Build it from the
++            # locked npm package's source revision on ARM64. Drop the unused
++            # native addons and clipboardy's bundled xsel binaries.
+@@ -46,0 +46,3 @@
++              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isAarch64 ''
++                install -m 755 ${libnut}/libnut.node "$modules"/@nut-tree-fork/libnut-linux/build/Release/libnut.node
++              ''}
+@@ -231,0 +234,2 @@
++              # nut.js uses getconf to detect 64-bit ARM.
++              (pkgs.lib.getBin pkgs.glibc)
+@@ -274 +278 @@
+-          # image. x86_64 only, like the addon. The window manager here is
++          # image. The window manager here is
+@@ -350,0 +355 @@
++            desktop-smoke
+@@ -358 +362,0 @@
+-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 { inherit desktop-smoke; }
+diff --git a/images/browser/libnut.nix b/images/browser/libnut.nix
+new file mode 100644
+index 0000000..2f87000
+--- /dev/null
++++ b/images/browser/libnut.nix
+@@ -0,0 +1,34 @@
++{ stdenv, lib, fetchFromGitHub, fetchzip, cmake, nodejs_22, libx11, libxi, libxtst }:
++
++let
++  nodeAddonApi = fetchzip {
++    url = "https://registry.npmjs.org/node-addon-api/-/node-addon-api-7.1.0.tgz";
++    hash = "sha256-CkULElzMFtwRTAa/0EHJWxmzfs96lid3BK5BXPXi0s0=";
++  };
++in stdenv.mkDerivation {
++  pname = "libnut";
++  version = "2.7.5";
++
++  # The source revision recorded by the locked @nut-tree-fork/libnut-linux package.
++  src = fetchFromGitHub {
++    owner = "ZachJW34";
++    repo = "libnut-core";
++    rev = "dd54b1b700b5749b03604b6635c0ccd59b215b9d";
++    hash = "sha256-IFJ4MclQnRqNMGvwtNbjT3+WfnDHxYamAB1HXY5YU6w=";
++  };
++
++  nativeBuildInputs = [ cmake ];
++  buildInputs = [ libx11 libxi libxtst ];
++  cmakeFlags = [ "-DCMAKE_JS_INC=${lib.getDev nodejs_22}/include/node" ];
++
++  preConfigure = ''
++    mkdir -p node_modules
++    ln -s ${nodeAddonApi} node_modules/node-addon-api
++  '';
++
++  installPhase = ''
++    runHook preInstall
++    install -Dm755 libnut.node "$out/libnut.node"
++    runHook postInstall
++  '';
++}
