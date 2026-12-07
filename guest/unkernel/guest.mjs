@@ -13,6 +13,7 @@ import { ROLE_POPUP, ROLE_SUBSURFACE } from 'wland/engine';
 import { createHeadless } from 'wland/headless';
 import { guestPath, listenControl } from './control.mjs';
 import { startDesktopBridge } from './desktop.mjs';
+import { checkInstanceDisk, stampDataDisk } from './disk.mjs';
 import { openGuestImage } from './image.mjs';
 import { bootImageFile, dataDiskFile, mappings, parseOptions } from './options.mjs';
 
@@ -46,12 +47,17 @@ function send(header, pixels) {
 
 async function dataDisk(template) {
   const disk = join(stateDirectory, dataDiskFile);
-  if (existsSync(disk)) return disk;
+  if (existsSync(disk)) {
+    const { stamped } = await checkInstanceDisk(stateDirectory);
+    if (!stamped) await stampDataDisk(stateDirectory);
+    return disk;
+  }
   // The host holds the per-state file lock through the Node exec.
   const temporary = disk + '.new';
   try {
     await rm(temporary, { force: true });
     await createImageFromKwsparse(temporary, template);
+    await stampDataDisk(stateDirectory);
     await rename(temporary, disk);
   } finally {
     await rm(temporary, { force: true });

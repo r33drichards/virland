@@ -140,6 +140,10 @@ them. Use `--mcp-port` to choose a specific MCP port.
 `virland delete work` shuts down the instance and moves its directory to
 `deleted/` inside the state directory. To recover it when the name is free,
 move the printed archive path back to `instances/work/` in that directory.
+`virland list --archives` reports each archive's last metadata change and
+allocated bytes for its disk and any bundled Wasm image. The reported
+allocation can include blocks shared by APFS clones. Add `--json` for paths
+and byte counts in JSON.
 
 The installed CLI keeps its state at `~/.local/state/virland`, or under
 `$XDG_STATE_HOME/virland` when set. The source CLI at `scripts/virland`
@@ -158,15 +162,16 @@ virland restore work before-update
 virland start work
 ```
 
-Snapshots under `snapshots/NAME/LABEL/` preserve the writable disk and instance
-settings. A version 2 `snapshot.json` records the Wasm image in
-`config.wasmImage`. Virland records the image used at boot and pins its Nix
-store path when saving a snapshot. The writable disk uses an APFS clone when
-available. Restore requires a version 2 manifest and its Wasm image.
+Each snapshot under `snapshots/NAME/LABEL/` contains `snapshot.json`,
+`nixos-computer-use-data.img`, and `computer-use.wasm`. The version 2 manifest
+references the bundled image by filename and records the data disk's size,
+SHA-256, and format version. Virland clones both files on APFS when possible.
+An image on another volume needs space for a full copy.
 
 Stop the instance before taking a snapshot or restoring in place. Restore
-archives the previous state under `deleted/` and leaves the restored instance
-stopped. `virland start` boots a fresh guest from the saved disk and Wasm image.
+verifies the disk before archiving any previous state under `deleted/`. It
+copies the disk and Wasm image into the restored instance directory.
+`virland start` then boots the stopped instance using those files.
 Snapshots are listed by original instance name even after that instance is
 deleted. Use `snapshots NAME --json` for structured output.
 
@@ -181,43 +186,49 @@ forwards. Restore accepts the same options as `create` and `update`.
 
 ### Back up and recover a snapshot
 
-An off-machine backup needs `snapshot.json`, `nixos-computer-use-data.img`, and
-the `.wasm` file referenced by `config.wasmImage`. Save the Wasm file alongside
-the snapshot, since the manifest's absolute path belongs to the original Mac.
-With `jq` installed, package the `work/before-update` snapshot with its image.
+Archive the contents of the snapshot directory.
 
 ```sh
 state="${VIRLAND_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/virland}"
 snapshot="$state/snapshots/work/before-update"
-image=$(jq -er '.config.wasmImage' "$snapshot/snapshot.json")
-tar -cf work-before-update.tar \
-  -C "$snapshot" snapshot.json nixos-computer-use-data.img \
-  -C "$(dirname "$image")" "$(basename "$image")"
+tar -cf work-before-update.tar -C "$snapshot" \
+  snapshot.json nixos-computer-use-data.img computer-use.wasm
 ```
 
-On the recovery Mac, extract into a new snapshot directory, move the image
-into Virland's `images/` directory, and update the manifest to use its local
-path. Then restore to a new instance and boot it.
+On the recovery Mac, extract into a new snapshot directory and restore from
+it. Set `VIRLAND_STATE_DIR` to the directory you use for the extraction.
 
 ```sh
-state="${VIRLAND_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/virland}"
-mkdir -p "$state"
-state=$(cd "$state" && pwd -P)
-snapshot="$state/snapshots/work/before-update"
-mkdir -p "$(dirname "$snapshot")" "$state/images"
-mkdir "$snapshot"
-tar -xf work-before-update.tar -C "$snapshot"
-image_name=$(jq -er '.config.wasmImage | split("/") | last' "$snapshot/snapshot.json")
-image_dir=$(mktemp -d "$state/images/recovered.XXXXXX")
-image="$image_dir/$image_name"
-mv "$snapshot/$image_name" "$image"
-jq --arg image "$image" '.config.wasmImage = $image' \
-  "$snapshot/snapshot.json" > "$snapshot/snapshot.json.new"
-mv "$snapshot/snapshot.json.new" "$snapshot/snapshot.json"
-
-virland restore work before-update --as work-recovered
+export VIRLAND_STATE_DIR="${VIRLAND_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/virland}"
+snapshot="$VIRLAND_STATE_DIR/snapshots/work/before-update"
+mkdir -p "$(dirname "$snapshot")" &&
+mkdir "$snapshot" &&
+tar -xf work-before-update.tar -C "$snapshot" &&
+virland restore work before-update --as work-recovered &&
 virland start work-recovered
 ```
+
+Use `scripts/virland` from a checkout if the recovery Mac has yet to build
+the guest image. The source launcher builds the host tools and boots from
+the Wasm image copied into the restored instance.
+
+### Recover a legacy backup
+
+Put the version 1 manifest and data disk under `snapshots/NAME/LABEL/` in
+the state directory. Supply an existing `computer-use.wasm` image when
+restoring. The command recovers the data disk into a new Wasm instance.
+
+```sh
+virland restore work before-update --as work-recovered \
+  --wasm-image /path/to/computer-use.wasm
+virland start work-recovered
+```
+
+Early version 2 backups that reference an absolute image path also accept
+`--wasm-image`. A legacy restore pins a supplied Nix store image locally.
+For older manifests without a saved checksum, Virland checks the ext4
+superblock and volume size. Take a new snapshot of the recovered instance
+to get a bundled image and recorded SHA-256.
 
 ### Desktop automation
 
@@ -297,7 +308,9 @@ Wayland compositor.
 its state directory. It holds the guest overlay, including Chromium's profile
 and MCP session state under `/var/lib/computer-use`. The systemd services see
 that directory at `/data`. The host locks the disk while the guest is running.
-Installing an updated flake reuses the disk when you next start the instance.
+The `data-disk.json` sidecar records the layout version paired with the image's
+`virland.rootfs.v1` section. Virland checks the version on start and restore.
+An image with a new persistent layout must use a new section and disk version.
 
 **Rendering.** Unkernel can expose software Wayland buffers as shared views
 to the Node compositor. The RGBA composition and the pipe to the macOS host
@@ -318,8 +331,8 @@ to `build/unkernel/guest.log`. Managed instances log to `guest.log` in
 their own directories.
 
 Run the snapshot smoke test on an Apple Silicon Mac with `jq` installed.
-It creates a disposable guest, saves a file, restores a snapshot, and checks
-the saved file and forwarded MCP endpoint after boot.
+It verifies portable restore, version 1 recovery, disk integrity checks,
+archive reporting, and the saved file and forwarded MCP endpoint after boot.
 
 ```sh
 virland_build=$(nix build .#virland --no-link --print-out-paths)

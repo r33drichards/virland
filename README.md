@@ -23,8 +23,8 @@ Chromium and `virland exec work -t` to connect to a guest shell.
 
 The flake builds `computer-use.wasm`, a WebAssembly kernel with the read-only
 NixOS filesystem embedded in a custom section. Each instance has a separate
-file-backed writable disk. Snapshots record both the disk contents and the
-Wasm image used to boot.
+file-backed writable disk. Snapshots bundle the Wasm image, the writable
+disk, and a manifest with the disk's size, SHA-256, and format version.
 
 ```sh
 virland stop work
@@ -34,4 +34,4 @@ virland start work-copy
 ```
 
 See the [Unkernel guide](docs/unkernel.md) for instance management, display and
-network settings, and portable backup and recovery.
+network settings, and recovery from portable and legacy backups.

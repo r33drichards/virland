@@ -22,6 +22,7 @@ buildNpmPackage {
       (runtime + "/cli.mjs")
       (runtime + "/control.mjs")
       (runtime + "/desktop.mjs")
+      (runtime + "/disk.mjs")
       (runtime + "/guest.mjs")
       (runtime + "/image.mjs")
       (runtime + "/options.mjs")

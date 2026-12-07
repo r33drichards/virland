@@ -2,14 +2,15 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { connectControl, controlSocket, messages, sendMessage } from './control.mjs';
+import { checkDiskMetadata, checkInstanceDisk, dataDiskInfo, stampDataDisk } from './disk.mjs';
 import { checkGuestImage } from './image.mjs';
 import { bootImageFile, dataDiskFile, defaults, mappings, parseOptions } from './options.mjs';
 
@@ -27,6 +28,8 @@ const prepareScript = join(repo, 'scripts/start-unkernel.sh');
 const guestScript = fileURLToPath(new URL('./guest.mjs', import.meta.url));
 const registry = 'instances';
 const snapshotVersion = 2;
+const snapshotImageFile = 'computer-use.wasm';
+const invocationDirectory = process.cwd();
 const namePattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const execute = promisify(execFile);
 
@@ -35,6 +38,7 @@ function usage() {
 
   create NAME [OPTIONS]             Register an instance
   list [--json]                     List instances and MCP endpoints
+  list --archives [--json]          Show archived instances and disk usage
   inspect NAME                      Show settings, state path and live status as JSON
   update NAME [OPTIONS]             Update a stopped instance
   start NAME                        Boot an instance
@@ -42,7 +46,8 @@ function usage() {
   delete NAME                       Stop and archive an instance directory
   snapshot NAME LABEL               Save a stopped instance's Wasm image, disk and settings
   snapshots NAME [--json]           List saved snapshots
-  restore NAME LABEL [--as NEW_NAME] [OPTIONS]
+  restore NAME LABEL [--as NEW_NAME] [--wasm-image PATH] [OPTIONS]
+                                    Supply a Wasm image when restoring a legacy backup
   exec NAME [-t] [--user USER] [--cwd DIR] [--] COMMAND [ARG...]
   open NAME [--headless] [--] PROGRAM [ARG...]
   windows NAME [--json]             List the guest's windows
@@ -74,6 +79,11 @@ function instancePath(name) {
 
 function snapshotPath(name, label) {
   return join(stateRoot, 'snapshots', name, label);
+}
+
+function instanceImage(config) {
+  return config.wasmImage === undefined ? guestImage :
+    resolve(stateRoot, instancePath(config.name), config.wasmImage);
 }
 
 async function loadConfig(name, missingOk = false) {
@@ -150,10 +160,38 @@ async function inspect(config) {
   const live = await controlRequest(config.name, 'status');
   return {
     ...config,
+    ...(config.wasmImage === undefined ? {} : { wasmImage: instanceImage(config) }),
     state: live?.phase ?? 'stopped',
     mcp: mcpUrl(config),
     directory: join(stateRoot, instancePath(config.name)),
   };
+}
+
+async function listArchives(json) {
+  const directory = join(stateRoot, 'deleted');
+  const missing = error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  };
+  const entries = await readdir(directory, { withFileTypes: true }).catch(missing) ?? [];
+  const results = await Promise.all(entries.filter(entry => entry.isDirectory()).map(async entry => {
+    const path = join(directory, entry.name);
+    const [archive, disk, image] = await Promise.all([
+      lstat(path).catch(missing),
+      lstat(join(path, dataDiskFile)).catch(missing),
+      lstat(join(path, snapshotImageFile)).catch(missing),
+    ]);
+    if (!archive?.isDirectory()) return null;
+    const allocatedBytes = [disk, image].reduce((sum, file) =>
+      sum + (file?.isFile() ? file.blocks * 512 : 0), 0);
+    return { name: entry.name, path, changedAt: archive.ctime.toISOString(), allocatedBytes };
+  }));
+  const archives = results.filter(Boolean).sort((a, b) => b.changedAt.localeCompare(a.changedAt));
+  if (json) console.log(JSON.stringify(archives, null, 2));
+  else {
+    console.log('ARCHIVE\tCHANGED\tALLOCATED BYTES');
+    for (const archive of archives) console.log(`${archive.name}\t${archive.changedAt}\t${archive.allocatedBytes}`);
+  }
 }
 
 async function portAvailable(port) {
@@ -210,30 +248,27 @@ async function prepareDiskTools() {
   if (!installed) await execute(prepareScript, ['--prepare-host'], { cwd: repo });
 }
 
-async function pinWasmImage(image) {
-  const source = await realpath(image);
+async function copyWasmImage(source, directory) {
+  const copy = join(directory, snapshotImageFile);
   await checkGuestImage(source);
+  await execute(binary, ['--clone-image', source, copy]);
+  await checkGuestImage(copy);
+}
+
+async function pinStoreImage(path) {
+  const image = await realpath(path);
+  const store = /^(\/nix\/store\/[^/]+)\//.exec(image);
+  if (!store) return null;
+  await checkGuestImage(image);
   const imageDirectory = join(stateRoot, 'images');
   await mkdir(imageDirectory, { recursive: true });
-  const images = await realpath(imageDirectory);
-  const store = /^(\/nix\/store\/[^/]+)\//.exec(source);
-  if (store) {
-    // Nix registers the root by its absolute location. Keep it outside
-    // snapshot and instance directories, which can be renamed.
-    const root = join(images, basename(store[1]));
-    if (!existsSync(root)) await execute('nix-store', ['--realise', store[1], '--add-root', root]);
-    return source;
-  }
-  if (source.startsWith(images + '/')) return source;
-  const directory = await mkdtemp(join(images, 'local-'));
-  const copy = join(directory, basename(source));
-  try {
-    await execute(binary, ['--clone-image', source, copy]);
-    return copy;
-  } catch (error) {
-    await rm(directory, { recursive: true, force: true });
-    throw error;
-  }
+  const root = join(await realpath(imageDirectory), basename(store[1]));
+  if (!existsSync(root)) await execute('nix-store', ['--realise', store[1], '--add-root', root]);
+  return image;
+}
+
+async function requireSnapshotFile(path) {
+  if (!(await lstat(path)).isFile()) throw new Error(`Snapshot file ${basename(path)} must be a regular file`);
 }
 
 async function takeSnapshot(name, label) {
@@ -247,17 +282,25 @@ async function takeSnapshot(name, label) {
     if (!existsSync(disk)) throw new Error(`Start and stop "${name}" once to initialize its disk`);
     const lastBoot = await readFile(join(directory, bootImageFile), 'utf8').catch(error => {
       if (error.code !== 'ENOENT') throw error;
-      return config.wasmImage;
+      return config.wasmImage && instanceImage(config);
     });
     if (!lastBoot) throw new Error(`Start and stop "${name}" with a Wasm image before taking a snapshot`);
     await prepareDiskTools();
-    const wasmImage = await pinWasmImage(lastBoot);
+    const { formatVersion } = await checkInstanceDisk(directory);
     const parent = join(stateRoot, 'snapshots', name);
     await mkdir(parent, { recursive: true });
     const temporary = await mkdtemp(join(parent, '.new-'));
     try {
-      await execute(binary, ['--clone-guest-disk', disk, join(temporary, dataDiskFile)]);
-      const snapshot = { version: snapshotVersion, createdAt: new Date().toISOString(), config: { ...config, wasmImage } };
+      const copiedDisk = join(temporary, dataDiskFile);
+      await execute(binary, ['--clone-guest-disk', disk, copiedDisk]);
+      const dataDisk = { formatVersion, ...await dataDiskInfo(copiedDisk, { digest: true }) };
+      await copyWasmImage(lastBoot, temporary);
+      const snapshot = {
+        version: snapshotVersion,
+        createdAt: new Date().toISOString(),
+        config: { ...config, wasmImage: snapshotImageFile },
+        dataDisk,
+      };
       await writeFile(join(temporary, 'snapshot.json'), JSON.stringify(snapshot, null, 2) + '\n');
       await rename(temporary, destination);
     } finally {
@@ -284,8 +327,9 @@ async function listSnapshots(name, json) {
   });
   const saved = await Promise.all(entries.filter(entry => entry.isDirectory() && namePattern.test(entry.name))
     .map(entry => loadSnapshot(name, entry.name)));
-  const snapshots = saved.filter(snapshot => snapshot.version === snapshotVersion);
-  snapshots.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.label.localeCompare(b.label));
+  const snapshots = saved.filter(snapshot => snapshot.version === 1 || snapshot.version === snapshotVersion);
+  snapshots.sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) ||
+    a.label.localeCompare(b.label));
   if (json) console.log(JSON.stringify(snapshots, null, 2));
   else {
     console.log('LABEL\tCREATED');
@@ -293,32 +337,88 @@ async function listSnapshots(name, json) {
   }
 }
 
-async function restoreSnapshot(name, label, args) {
-  const fork = args[0] === '--as';
-  const target = fork ? instanceName(args[1]) : name;
-  await withRegistryLock(async () => {
-    const snapshot = await loadSnapshot(name, label);
-    if (snapshot.version !== snapshotVersion || typeof snapshot.config?.wasmImage !== 'string') {
-      throw new Error(`Snapshot "${name}/${label}" requires the version ${snapshotVersion} Wasm format`);
+function restoreOptions(args) {
+  const instanceOptions = [];
+  let target;
+  let image;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === '--as') {
+      if (target) throw new Error('Specify --as once');
+      target = instanceName(args[++i]);
+    } else if (flag === '--wasm-image') {
+      if (image) throw new Error('Specify --wasm-image once');
+      const value = args[++i];
+      if (!value || value.startsWith('--')) throw new Error('Pass a Wasm path to --wasm-image');
+      image = resolve(invocationDirectory, value);
+    } else {
+      instanceOptions.push(flag);
     }
+  }
+  return { target, image, instanceOptions };
+}
+
+async function restoreSource(name, label, suppliedImage) {
+  const directory = snapshotPath(name, label);
+  const snapshot = await loadSnapshot(name, label);
+  if (![1, snapshotVersion].includes(snapshot.version) || !snapshot.config ||
+      typeof snapshot.config !== 'object' || Array.isArray(snapshot.config)) {
+    throw new Error(`Unsupported snapshot manifest for "${name}/${label}"`);
+  }
+  const { baseImage, wasmImage, ...settings } = snapshot.config;
+  let image;
+  if (snapshot.version === 1) {
+    if (!suppliedImage) throw new Error('Restore a version 1 snapshot with --wasm-image PATH');
+    checkDiskMetadata(undefined, { legacy: true });
+    image = suppliedImage;
+  } else if (wasmImage === snapshotImageFile) {
+    if (suppliedImage) throw new Error('This snapshot already includes its Wasm image');
+    checkDiskMetadata(snapshot.dataDisk);
+    image = join(directory, snapshotImageFile);
+    await requireSnapshotFile(image);
+  } else if (typeof wasmImage === 'string' && isAbsolute(wasmImage)) {
+    image = suppliedImage ?? wasmImage;
+    checkDiskMetadata(snapshot.dataDisk, { legacy: true });
+  } else {
+    throw new Error(`Expected ${snapshotImageFile} in the snapshot directory`);
+  }
+  const disk = join(directory, dataDiskFile);
+  await requireSnapshotFile(disk);
+  return {
+    image, disk, settings,
+    bundled: snapshot.version === snapshotVersion && wasmImage === snapshotImageFile,
+    dataDisk: snapshot.version === 1 ? undefined : snapshot.dataDisk,
+  };
+}
+
+async function restoreSnapshot(name, label, args) {
+  const { target: newName, image, instanceOptions } = restoreOptions(args);
+  const target = newName ?? name;
+  await withRegistryLock(async () => {
+    const snapshot = await restoreSource(name, label, image);
     const directory = join(stateRoot, instancePath(target));
     const replacing = existsSync(directory);
-    if (fork && replacing) throw new Error(`"${target}" already exists`);
+    if (newName && replacing) throw new Error(`"${target}" already exists`);
     if (replacing) {
       await loadConfig(target);
       if (await controlRequest(target, 'status')) throw new Error(`Stop "${target}" before restoring a disk snapshot`);
     }
-    const base = { ...snapshot.config, name: target, ...(fork ? { mcpPort: undefined, forwards: [] } : {}) };
-    const config = await choosePorts(parseOptions(fork ? args.slice(2) : args, base));
+    const base = { ...defaults, ...snapshot.settings, name: target, wasmImage: snapshotImageFile };
+    if (newName) Object.assign(base, { mcpPort: undefined, forwards: [] });
+    const config = await choosePorts(parseOptions(instanceOptions, base));
     await prepareDiskTools();
-    config.wasmImage = await pinWasmImage(config.wasmImage);
     const archives = join(stateRoot, 'deleted');
     if (replacing) await mkdir(archives, { recursive: true });
     const temporary = await mkdtemp(replacing ? join(archives, `${target}-before-restore-`) : join(stateRoot, registry, '.new-'));
     const staged = await stat(temporary, { bigint: true });
     try {
-      const disk = join(snapshotPath(name, label), dataDiskFile);
-      await execute(binary, ['--clone-image', disk, join(temporary, dataDiskFile)]);
+      const disk = join(temporary, dataDiskFile);
+      await execute(binary, ['--clone-image', snapshot.disk, disk]);
+      await dataDiskInfo(disk, { expected: snapshot.dataDisk });
+      await stampDataDisk(temporary);
+      const storeImage = snapshot.bundled ? null : await pinStoreImage(snapshot.image);
+      if (storeImage) config.wasmImage = storeImage;
+      else await copyWasmImage(snapshot.image, temporary);
       await writeFile(join(temporary, 'config.json'), JSON.stringify(config, null, 2) + '\n');
       if (replacing) await execute(binary, ['--swap-guest', directory, temporary]);
       else await rename(temporary, directory);
@@ -350,8 +450,9 @@ function cliOptions(options) {
 async function startProcess(config) {
   const directory = join(stateRoot, instancePath(config.name));
   if (config.baseImage !== undefined) throw new Error(`"${config.name}" uses a legacy instance format. Virland requires a Wasm guest image`);
-  const image = config.wasmImage ?? guestImage;
+  const image = instanceImage(config);
   await checkGuestImage(image);
+  if (existsSync(join(directory, dataDiskFile))) await checkInstanceDisk(directory);
   const argv = [process.execPath, guestScript, image, directory, ...cliOptions(config)];
   const log = join(directory, 'guest.log');
   try {
@@ -385,7 +486,7 @@ async function start(name) {
       const buildProcess = spawn(prepareScript, ['--prepare'], {
         cwd: repo,
         stdio: 'inherit',
-        env: { ...process.env, VIRLAND_GUEST_IMAGE: config.wasmImage ?? guestImage },
+        env: { ...process.env, VIRLAND_GUEST_IMAGE: instanceImage(config) },
       });
       const [code] = await once(buildProcess, 'exit');
       if (code !== 0) throw new Error('Could not prepare the Virland host and guest image');
@@ -507,9 +608,12 @@ async function main([command, ...args]) {
   await mkdir(join(stateRoot, registry), { recursive: true });
   process.chdir(stateRoot);
   if (command === 'list') {
-    if (args.length && (args.length !== 1 || args[0] !== '--json')) throw new Error('Use list or list --json');
+    const json = args.includes('--json');
+    const archives = args.includes('--archives');
+    if (args.length !== Number(json) + Number(archives)) throw new Error('Use list [--archives] [--json]');
+    if (archives) return listArchives(json);
     const instances = await Promise.all((await configs()).map(inspect));
-    if (args[0] === '--json') console.log(JSON.stringify(instances, null, 2));
+    if (json) console.log(JSON.stringify(instances, null, 2));
     else {
       console.log('NAME\tSTATE\tMCP');
       for (const instance of instances) console.log(`${instance.name}\t${instance.state}\t${instance.mcp}`);
