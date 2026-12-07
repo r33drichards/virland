@@ -1,4 +1,0 @@
-module CVgpuVulkan {
-    header "vgpu_vulkan_engine.h"
-    export *
-}

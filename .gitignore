@@ -1,24 +1,7 @@
 # Build outputs
-host/.build/
-host/.swiftpm/
-guest/proxy/build/
-guest/tests/*/build/
-guest/icd/build/
 build/
 /guest/unkernel/node_modules/
 /.state/unkernel/
-
-# Linux kernel module build artifacts
-*.ko
-*.o
-*.mod
-*.mod.c
-*.mod.o
-*.cmd
-.*.cmd
-modules.order
-Module.symvers
-.tmp_versions/
 
 # OS / editor noise
 .DS_Store

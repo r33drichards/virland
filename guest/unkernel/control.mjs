@@ -4,6 +4,7 @@ import { createConnection, createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 
 export const controlSocket = 'control.sock';
+export const guestPath = '/run/wrappers/bin:/run/current-system/sw/bin:/run/kw/bin:/usr/bin:/bin';
 
 export function messages(socket) {
   return createInterface({ input: socket, crlfDelay: Infinity });
@@ -29,7 +30,7 @@ async function serveExec(vm, request, socket, lines, signal) {
   const config = {
     user: user ?? 'computer-use',
     cwd,
-    env: { PATH: '/run/wrappers/bin:/run/current-system/sw/bin:/run/kw/bin:/usr/bin:/bin' },
+    env: { PATH: guestPath },
     timeout: 90_000,
     signal,
   };
@@ -81,7 +82,7 @@ async function serveExec(vm, request, socket, lines, signal) {
 
 // The Swift launcher holds the data disk flock before entering this process.
 // Only the disk owner may remove a socket left by an earlier process.
-export async function listenControl({ status, getVm, stop }) {
+export async function listenControl({ status, getVm, windows, setAttached, openDetached, stop }) {
   await rm(controlSocket, { force: true });
   const clients = new Set();
   const server = createServer(socket => {
@@ -103,6 +104,21 @@ export async function listenControl({ status, getVm, stop }) {
         switch (request.type) {
           case 'status':
             await send({ type: 'status', ...status() });
+            break;
+          case 'windows':
+            await send({ type: 'windows', windows: windows() });
+            break;
+          case 'connect':
+            setAttached(request.window, true);
+            await send({ type: 'connected' });
+            break;
+          case 'detach':
+            setAttached(request.window, false);
+            await send({ type: 'detached' });
+            break;
+          case 'open-detached':
+            await openDetached(request.argv);
+            await send({ type: 'opened' });
             break;
           case 'stop':
             await send({ type: 'stopping' });

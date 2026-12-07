@@ -1,7 +1,52 @@
+diff --git a/images/browser/browser/desktop.js b/images/browser/browser/desktop.js
+index 57c0ee8..230fe90 100644
+--- a/images/browser/browser/desktop.js
++++ b/images/browser/browser/desktop.js
+@@ -227 +227 @@ const MAX_IMAGES = 10;
+-export async function runOperations(nut, { operations, config = {} }, { size, png = encodePng, reportHeld } = {}) {
++export async function runOperations(nut, { operations, config = {} }, { size, png = encodePng, reportHeld, describeWindow } = {}) {
+@@ -247 +247 @@ export async function runOperations(nut, { operations, config = {} }, { size, pn
+-  const describe = async (win) => ({ title: await win.title, region: plainRegion(await win.region) });
++  const describe = describeWindow || (async (win) => ({ title: await win.title, region: plainRegion(await win.region) }));
+@@ -597,13 +597 @@ export function createDesktop({ start = startWorker, getSize = displaySize, time
+-        const { results, images, screen, released } = output;
+-        const failed = results.find((r) => !r.success);
+-        const body = JSON.stringify({ results, screen, ...(released ? { released } : {}) }, null, 2);
+-        return {
+-          content: [
+-            {
+-              type: 'text',
+-              text: failed ? `Desktop pipeline failed at operation ${results.length - 1} ("${failed.operation}"): ${failed.error}\n\n${body}` : body,
+-            },
+-            ...images.map((data) => ({ type: 'image', data, mimeType: 'image/png' })),
+-          ],
+-          ...(failed ? { isError: true } : {}),
+-        };
++        return formatDesktopResult(output);
+@@ -622,0 +611,16 @@ const errorResult = (text) => ({ content: [{ type: 'text', text }], isError: tru
++export function formatDesktopResult(output) {
++  const { results, images, screen, released } = output;
++  const failed = results.find((r) => !r.success);
++  const body = JSON.stringify({ results, screen, ...(released ? { released } : {}) }, null, 2);
++  return {
++    content: [
++      {
++        type: 'text',
++        text: failed ? `Desktop pipeline failed at operation ${results.length - 1} ("${failed.operation}"): ${failed.error}\n\n${body}` : body,
++      },
++      ...images.map((data) => ({ type: 'image', data, mimeType: 'image/png' })),
++    ],
++    ...(failed ? { isError: true } : {}),
++  };
++}
++
 diff --git a/images/browser/browser/entrypoint.sh b/images/browser/browser/entrypoint.sh
-index f4a8f3c..aa1163d 100644
+index f4a8f3c..bf3f9e2 100644
 --- a/images/browser/browser/entrypoint.sh
 +++ b/images/browser/browser/entrypoint.sh
+@@ -5 +5 @@
+-# server (private port 8081). docs/desktop.md describes the desktop.
++# worker. docs/desktop.md describes the desktop.
 @@ -34 +34 @@ fi
 -WEBSOCKIFY_BIND=127.0.0.1
 +default_websockify_bind=127.0.0.1
@@ -27,7 +72,7 @@ index f4a8f3c..aa1163d 100644
 +  export XDG_SESSION_TYPE=x11
 +  export GDK_BACKEND=x11
 +fi
-@@ -172,0 +181,26 @@ trap 'cleanup; exit 143' TERM INT
+@@ -172,0 +181,25 @@ trap 'cleanup; exit 143' TERM INT
 +start_session_bus() {
 +  rm -f "$XDG_RUNTIME_DIR/bus"
 +  dbus-daemon --config-file="$DBUS_SESSION_CONF" --address="$DBUS_SESSION_BUS_ADDRESS" \
@@ -40,21 +85,20 @@ index f4a8f3c..aa1163d 100644
 +}
 +
 +start_tools() {
-+  browser-mcp &
-+  pids+=($!)
-+  EXEC_LOG_DIR="${EXEC_LOG_DIR:-$PROFILE_DIR/exec-logs}" bash "$EXEC_SERVER" &
++  export EXEC_LOG_DIR="${EXEC_LOG_DIR:-$PROFILE_DIR/exec-logs}"
++  computer-use-mcp-js &
 +  pids+=($!)
 +}
 +
 +if [ "${COMPUTER_USE_ROOTLESS:-0}" = 1 ]; then
 +  start_session_bus
-+  foot --title='NixOS Terminal' --term=xterm-256color "$SHELL" -i &
++  foot --title='NixOS Terminal' --term=xterm-256color "${VIRLAND_TERMINAL_SHELL:-$SHELL}" -i &
 +  start_tools
 +  wait -n "${pids[@]}"
-+  exit
++  exit 1
 +fi
 +
-@@ -183,3 +217,8 @@ trap 'cleanup; exit 143' TERM INT
+@@ -183,3 +216,8 @@ trap 'cleanup; exit 143' TERM INT
 -Xvnc :99 -geometry "${SCREEN_W}x${SCREEN_H}" -depth "$SCREEN_D" -nolisten tcp -ac \
 -  -rfbport 5900 -localhost -UseIPv6=0 -SecurityTypes None -AlwaysShared \
 -  -AcceptSetDesktopSize -SendPrimary=0 &
@@ -66,7 +110,7 @@ index f4a8f3c..aa1163d 100644
 +    -rfbport 5900 -localhost -UseIPv6=0 -SecurityTypes None -AlwaysShared \
 +    -AcceptSetDesktopSize -SendPrimary=0 &
 +fi
-@@ -198,8 +237 @@ xset s off s noblank 2>/dev/null || true
+@@ -198,8 +236 @@ xset s off s noblank 2>/dev/null || true
 -rm -f "$XDG_RUNTIME_DIR/bus"
 -dbus-daemon --config-file="$DBUS_SESSION_CONF" --address="$DBUS_SESSION_BUS_ADDRESS" \
 -  --nofork --nopidfile &
@@ -76,21 +120,43 @@ index f4a8f3c..aa1163d 100644
 -  sleep 0.1
 -done
 +start_session_bus
-@@ -294,2 +326,4 @@ keep_running watch_screen_size
+@@ -294,2 +325,4 @@ keep_running watch_screen_size
 -websockify --web "$NOVNC_WEB" "$WEBSOCKIFY_BIND:6080" 127.0.0.1:5900 &
 -pids+=($!)
 +if [ -z "$XWAYLAND_BIN" ]; then
 +  websockify --web "$NOVNC_WEB" "$WEBSOCKIFY_BIND:6080" 127.0.0.1:5900 &
 +  pids+=($!)
 +fi
-@@ -304,3 +337,0 @@ fi
+@@ -304,6 +337 @@ fi
 -browser-mcp &
 -pids+=($!)
 -
-@@ -308,2 +339 @@ pids+=($!)
+-# Shell commands for run_js (mcp-exec, on loopback only): see exec-server.sh.
 -EXEC_LOG_DIR="${EXEC_LOG_DIR:-$PROFILE_DIR/exec-logs}" bash "$EXEC_SERVER" &
 -pids+=($!)
 +start_tools
+diff --git a/images/browser/browser/exec-server.sh b/images/browser/browser/exec-server.sh
+index 1c6bf01..951c832 100644
+--- a/images/browser/browser/exec-server.sh
++++ b/images/browser/browser/exec-server.sh
+@@ -7,10 +7 @@
+-# Who can call it. It has no login, and it shares the pod's loopback with
+-# Chromium, where any web page the session opens runs. Three things keep
+-# pages (and everything outside the pod) out:
+-# - it listens on 127.0.0.1 only: the backend, the only peer the session
+-#   NetworkPolicy admits, cannot reach it;
+-# - --reject-browser-requests: a request with an Origin or Sec-Fetch-* header
+-#   is answered 403. A browser adds those itself and page script cannot remove
+-#   them; mcp-js sends neither. The same rule as callers.js for this
+-#   container's own server;
+-# - mcp-exec only answers a loopback Host (DNS rebinding) and only JSON bodies.
++# MCP-JS starts this worker with stdio pipes in the desktop session.
+@@ -25 +15,0 @@ EXEC_LOG_DIR="${EXEC_LOG_DIR:?set EXEC_LOG_DIR (where mcp-exec keeps the logs of
+-EXEC_MCP_PORT="${EXEC_MCP_PORT:-8082}"
+@@ -38,2 +28 @@ cd "$HOME"
+-exec mcp-exec --http-port "$EXEC_MCP_PORT" --bind-address 127.0.0.1 \
+-  --reject-browser-requests --directory-path "$EXEC_LOG_DIR"
++exec mcp-exec --directory-path "$EXEC_LOG_DIR"
 diff --git a/images/browser/browser/files.js b/images/browser/browser/files.js
 index 59231e5..bc27eaf 100644
 --- a/images/browser/browser/files.js
@@ -101,28 +167,148 @@ index 59231e5..bc27eaf 100644
 @@ -292,0 +293 @@ export function setDownloadDir(profileDir, dir) {
 +  if (nativeFrame) section('browser').custom_chrome_frame = false;
 diff --git a/images/browser/browser/server.js b/images/browser/browser/server.js
-index c7bc3f3..23bc4f2 100644
+index c7bc3f3..957c9f0 100644
 --- a/images/browser/browser/server.js
 +++ b/images/browser/browser/server.js
-@@ -33 +33,3 @@ if (process.argv[2] === 'download-dir') {
+@@ -4 +4 @@
+- * Browser automation MCP server (Streamable HTTP).
++ * Browser and desktop automation worker for MCP-JS (stdio).
+@@ -14,2 +13,0 @@
+- * Reachable only on the Railway private network; mcp-js (JWT auth + OPA
+- * policy) is the public entry point.
+@@ -20 +17,0 @@ import fs from 'node:fs';
+-import http from 'node:http';
+@@ -22 +19 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
++import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+@@ -25,3 +22 @@ import puppeteer from 'puppeteer-core';
+-import { createClipboard } from './clipboard.js';
+-import { createFiles, setDownloadDir } from './files.js';
+-import { mcpCallerRefusal } from './callers.js';
++import { setDownloadDir } from './files.js';
+@@ -28,0 +24 @@ import { DESKTOP_TOOL, createDesktop } from './desktop.js';
++import { WAYLAND_DESKTOP_TOOL, runWaylandDesktop } from './wayland-desktop.mjs';
+@@ -33 +29,3 @@ if (process.argv[2] === 'download-dir') {
 -  setDownloadDir(process.argv[3], process.argv[4]);
 +  setDownloadDir(process.argv[3], process.argv[4], {
 +    nativeFrame: process.env.COMPUTER_USE_ROOTLESS === '1',
 +  });
-@@ -38,0 +41,2 @@ const PORT = Number(process.env.BROWSER_MCP_PORT || 8081);
-+const BIND_HOST = process.env.BROWSER_MCP_BIND_HOST || '::';
+@@ -38 +36 @@ const CDP_URL = process.env.CDP_URL || 'http://127.0.0.1:9222';
+-const PORT = Number(process.env.BROWSER_MCP_PORT || 8081);
 +const ROOTLESS = process.env.COMPUTER_USE_ROOTLESS === '1';
-@@ -407 +411 @@ const TOOLS = [
+@@ -44,5 +41,0 @@ const MAX_HEIGHT = 2160;
+-// The folder the session page moves files in and out of (files.js); none
+-// unless FILES_DIR says where it is.
+-const files = process.env.FILES_DIR
+-  ? createFiles({ dir: process.env.FILES_DIR, maxBytes: Number(process.env.FILES_MAX_BYTES) || undefined, clipboard: createClipboard() })
+-  : null;
+@@ -51 +44 @@ const files = process.env.FILES_DIR
+-const desktop = createDesktop();
++const desktop = ROOTLESS ? runWaylandDesktop : createDesktop();
+@@ -62,2 +55 @@ const LAUNCH_TIMEOUT_MS = 60000;
+-// hidden: started ahead of use, with no window (/browser/start).
+-function launchBrowser({ hidden = false } = {}) {
++function launchBrowser() {
+@@ -65,2 +57,2 @@ function launchBrowser({ hidden = false } = {}) {
+-    const env = hidden ? { ...process.env, BROWSER_START_HIDDEN: '1' } : process.env;
+-    const child = spawn(LAUNCHER, [], { stdio: ['ignore', 'inherit', 'inherit'], env });
++    // Reserve stdout for MCP messages.
++    const child = spawn(LAUNCHER, [], { stdio: ['ignore', 2, 2] });
+@@ -83 +75 @@ function launchBrowser({ hidden = false } = {}) {
+-async function connectBrowser(options) {
++async function connectBrowser() {
+@@ -92 +84 @@ async function connectBrowser(options) {
+-  await launchBrowser(options);
++  await launchBrowser();
+@@ -104,14 +95,0 @@ function maximiseFirstWindow() {
+-// A new session's browser, started ahead of its first use: the backend asks
+-// once it has created the session or adopted it from the warm pool
+-// (POST /browser/start). A pod waiting in the pool is never asked, and a
+-// restored one keeps whatever it was running. Once per run of this server:
+-// a repeat, or one after somebody closed Chromium, starts nothing.
+-let startAsked = false;
+-
+-function startAhead() {
+-  if (startAsked || !LAUNCHER) return false;
+-  startAsked = true;
+-  getBrowser({ hidden: true }).catch((err) => console.warn(`browser MCP: Chromium not started ahead of use: ${err.message || err}`));
+-  return true;
+-}
+-
+@@ -122 +100 @@ let browserPromise = null;
+-async function getBrowser(options) {
++async function getBrowser() {
+@@ -127 +105 @@ async function getBrowser(options) {
+-  browserPromise = connectBrowser(options);
++  browserPromise = connectBrowser();
+@@ -407 +385 @@ const TOOLS = [
 -  DESKTOP_TOOL,
-+  ...(ROOTLESS ? [] : [DESKTOP_TOOL]),
-@@ -415 +419,3 @@ async function callTool(name, args = {}) {
--  if (name === DESKTOP_TOOL.name) return desktop(args);
-+  if (name === DESKTOP_TOOL.name) {
-+    return ROOTLESS ? text('desktop_execute requires the XFCE desktop mode', true) : desktop(args);
-+  }
-@@ -507 +513 @@ http
++  ROOTLESS ? WAYLAND_DESKTOP_TOOL : DESKTOP_TOOL,
+@@ -445,63 +423 @@ function buildServer() {
+-async function readBody(req) {
+-  const chunks = [];
+-  for await (const chunk of req) chunks.push(chunk);
+-  const raw = Buffer.concat(chunks).toString('utf8');
+-  return raw ? JSON.parse(raw) : undefined;
+-}
+-
+-// Stateless Streamable HTTP: a fresh server+transport per request.
+-http
+-  .createServer(async (req, res) => {
+-    // Healthy is this server answering. Chromium is not part of it: a session
+-    // is ready before its browser was ever opened, and stays ready after
+-    // somebody closed it. The next browser_execute call starts it.
+-    if (req.url === '/healthz') {
+-      res.writeHead(200).end('ok');
+-      return;
+-    }
+-    if (req.url === '/browser/start') {
+-      if (req.method !== 'POST') {
+-        res.writeHead(405, { Allow: 'POST' }).end();
+-        return;
+-      }
+-      // The backend asks, through the pod; a web page in the session may not.
+-      const refused = mcpCallerRefusal(req);
+-      if (refused) {
+-        res.writeHead(403).end('forbidden');
+-        return;
+-      }
+-      const started = startAhead();
+-      res.writeHead(started ? 202 : 200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ started }));
+-      return;
+-    }
+-    if (files && (await files(req, res))) return;
+-    if (!req.url.startsWith('/mcp')) {
+-      res.writeHead(404).end();
+-      return;
+-    }
+-    if (req.method !== 'POST') {
+-      res.writeHead(405, { Allow: 'POST' }).end();
+-      return;
+-    }
+-    const refused = mcpCallerRefusal(req);
+-    if (refused) {
+-      console.warn(`browser MCP: refused a request that did not come from mcp-js (${refused})`);
+-      res.writeHead(403).end('forbidden');
+-      return;
+-    }
+-    try {
+-      const body = await readBody(req);
+-      const server = buildServer();
+-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+-      res.on('close', () => {
+-        transport.close();
+-        server.close();
+-      });
+-      await server.connect(transport);
+-      await transport.handleRequest(req, res, body);
+-    } catch (err) {
+-      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
+-      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: String(err.message || err) }, id: null }));
+-    }
+-  })
 -  .listen(PORT, '::', () => console.log(`browser MCP listening on :${PORT}/mcp (CDP ${CDP_URL})`));
-+  .listen(PORT, BIND_HOST, () => console.log(`browser MCP listening on port ${PORT} (CDP ${CDP_URL})`));
++await buildServer().connect(new StdioServerTransport());
 diff --git a/images/browser/browser/session-chromium.sh b/images/browser/browser/session-chromium.sh
 index 3d53a90..0dd0e1e 100644
 --- a/images/browser/browser/session-chromium.sh

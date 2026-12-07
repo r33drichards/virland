@@ -18,7 +18,8 @@ let
     system:
     let
       pkgs = nixpkgs.legacyPackages.${system};
-      runtime = import ./browser-runtime.nix { inherit pkgs computer-use mcp-exec; };
+      browser = import ./browser-runtime.nix { inherit pkgs computer-use mcp-exec gateway; };
+      inherit (browser) desktopOperations runtime;
       server = mcpjs.packages.${system}.default.overrideAttrs (old: {
         cargoDeps = old.cargoDeps.overrideAttrs (vendor: {
           # Vendor staging depends on the pinned Cargo.lock and is shared across architectures.
@@ -28,32 +29,40 @@ let
         });
       });
       ops = computer-use.outPath + "/images/mcp-js";
+      mcpServers = pkgs.writeText "computer-use-mcp-servers.json" (builtins.toJSON [
+        {
+          name = "browser";
+          transport = "stdio";
+          command = "browser-mcp";
+        }
+        {
+          name = "exec";
+          transport = "stdio";
+          command = "computer-use-exec";
+        }
+      ]);
       gateway = pkgs.writeShellApplication {
         name = "computer-use-mcp-js";
         runtimeInputs = [ pkgs.coreutils ];
         text = ''
-          # Fail closed if either desktop tool service is not available.
-          for port in 8081 8082; do
-            for attempt in $(seq 1 30); do
-              if (exec 9<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-                break
-              fi
-              if [ "$attempt" -eq 30 ]; then
-                printf 'Computer Use upstream port %s is not ready\n' "$port" >&2
-                exit 1
-              fi
-              sleep 1
-            done
-          done
           data_dir="''${DATA_DIR:-/data}"
           export HOME="$data_dir/chrome/home"
           mkdir -p "$HOME" "$data_dir/mcp/sessions"
           cd "$HOME"
+          export MCP_V8_BIND_HOST="''${MCP_V8_BIND_HOST:-127.0.0.1}"
+          export MCP_V8_HTTP_PORT="''${MCP_V8_HTTP_PORT:-8080}"
+          export MCP_V8_ALLOWED_ORIGINS="''${MCP_V8_ALLOWED_ORIGINS:-http://localhost:$MCP_V8_HTTP_PORT,http://127.0.0.1:$MCP_V8_HTTP_PORT}"
           export MCP_V8_HEAP_STORE=none
-          export MCP_V8_MCP_CONFIG=${ops + "/mcp-servers.json"}
+          export MCP_V8_MCP_CONFIG=${mcpServers}
+          export MCP_V8_MCP_STUBS=false
           export MCP_V8_SESSION_DB_PATH="$data_dir/mcp/sessions"
           export MCP_V8_RUN_JS_DESCRIPTION=@${ops + "/run_js.md"}
-          export MCP_V8_INSTRUCTIONS=@${ops + "/instructions.md"}
+          instructions='Discover the available guest tools with mcp.listTools() inside run_js.'
+          if [[ "''${COMPUTER_USE_ROOTLESS:-0}" == 1 ]]; then
+            instructions+=' In this rootless guest, desktop_execute controls Wayland windows. Call getWindows for window IDs, then pass windowId to target the listed window. Coordinates are relative to that window.'
+          fi
+          MCP_V8_INSTRUCTIONS="$instructions"$'\n\n'"$(< ${ops + "/instructions.md"})"
+          export MCP_V8_INSTRUCTIONS
           export MCP_V8_POLICIES_JSON='{"mcp_tools":{"policies":[{"url":"file://${ops + "/mcp_tools.rego"}"}]},"filesystem":{"policies":[{"url":"file://${ops + "/filesystem.rego"}"}]}}'
           exec ${server}/bin/server "$@"
         '';
@@ -64,7 +73,6 @@ let
         ln -s ${pkgs.bash}/bin/bash "$out/bin/sh"
         ln -s ${pkgs.bashInteractive}/bin/bash "$out/bin/bash"
         ln -s ${pkgs.coreutils}/bin/env "$out/usr/bin/env"
-        ln -s ${gateway}/bin/computer-use-mcp-js "$out/bin/computer-use-mcp-js"
         printf 'root:x:0:0:root:/root:/bin/bash\nbrowser:x:1000:1000:browser:/data/chrome/home:/bin/bash\n' > "$out/etc/passwd"
         printf 'root:x:0:\nbrowser:x:1000:\n' > "$out/etc/group"
         echo 6272736a732d73657373696f6e2d3031 > "$out/etc/machine-id"
@@ -80,8 +88,6 @@ let
         contents = [
           rootfs
           runtime
-          gateway
-          server
         ];
         extraCommands = ''
           mkdir -p tmp
@@ -93,12 +99,16 @@ let
             "SESSION_MODE=1"
             "DATA_DIR=/data"
             "HOME=/data/chrome/home"
+            "MCP_V8_BIND_HOST=0.0.0.0"
           ];
           User = "1000:1000";
-          ExposedPorts."6080/tcp" = { };
+          ExposedPorts = {
+            "6080/tcp" = { };
+            "8080/tcp" = { };
+          };
         };
       };
-      inherit gateway runtime;
+      inherit desktopOperations gateway runtime;
     }
   );
   unkernelImage =
@@ -145,7 +155,10 @@ in
           image = "computer-use:nix";
           imageStream = self.packages.${pkgs.stdenv.hostPlatform.system}.imageStream;
           pull = "never";
-          ports = [ "127.0.0.1:6080:6080" ];
+          ports = [
+            "127.0.0.1:6080:6080"
+            "127.0.0.1:8080:8080"
+          ];
           volumes = [ "/var/lib/computer-use:/data" ];
           extraOptions = [
             "--cap-drop=ALL"

@@ -11,19 +11,14 @@ stdenv.mkDerivation {
 
   src = lib.fileset.toSource {
     root = ./Sources;
-    fileset = lib.fileset.unions [
-      ./Sources/UnkernelHost
-      ./Sources/VgpuHost/CompositorWindow.swift
-      ./Sources/VgpuHost/KeyMap.swift
-    ];
+    fileset = ./Sources/UnkernelHost;
   };
   nativeBuildInputs = [ swift ];
   buildInputs = [ apple-sdk ];
 
   buildPhase = ''
     runHook preBuild
-    swiftc -O UnkernelHost/main.swift VgpuHost/CompositorWindow.swift VgpuHost/KeyMap.swift \
-      -o virland-unkernel-host
+    swiftc -O UnkernelHost/*.swift -o virland-unkernel-host
     runHook postBuild
   '';
 

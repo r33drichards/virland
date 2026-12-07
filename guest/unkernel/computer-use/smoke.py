@@ -100,14 +100,22 @@ async def smoke(exchange, desktop=False, unkernel=True):
         "capabilities": {}, "clientInfo": {"name": "nix-desktop-smoke", "version": "1"}})
     await send("notifications/initialized", {}, False)
     tools = await send("tools/list", {})
-    assert "run_js" in {tool["name"] for tool in tools["tools"]}
+    names = {tool["name"] for tool in tools["tools"]}
+    assert "run_js" in names
+    assert not any(name.startswith("runjs__") for name in names), names
 
     async def run_js(code, timeout=None):
         arguments = {"code": code}
         if timeout is not None:
             arguments["execution_timeout_secs"] = timeout
         result = await send("tools/call", {"name": "run_js", "arguments": arguments})
-        return "\n".join(item.get("text", "") for item in result["content"])
+        return json.loads(result["content"][0]["text"])["output"]
+
+    available = set(json.loads(await run_js(r"""
+console.log(JSON.stringify(mcp.listTools().map(({server, name}) => server + "." + name)));
+""")))
+    assert {"browser.browser_execute", "exec.exec", "exec.stream_logs"} <= available, available
+    assert "browser.desktop_execute" in available, available
 
     storage = await run_js(r"""
 const path = `/data/.computer-use-smoke-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -138,17 +146,16 @@ console.log("Computer Use Nix browser verified");
         # The first call may start Chromium after the MCP upstream deadline.
         browser = await run_js(browser_code, timeout=68)
     assert "Computer Use Nix browser verified" in browser, browser
-    if desktop:
-        screenshot = await run_js(r"""
+    screenshot = await run_js(r"""
 const r = await mcp.callTool("browser", "desktop_execute", {
-  operations: [{type: "screen.grab"}]
+  operations: [{type: "screen.width"}, {type: "screen.height"}, {type: "screen.grab"}]
 });
 if (r.isError || !r.content?.some(c => c.type === "image" && c.data?.startsWith("iVBOR"))) {
   throw Error("The desktop did not return a PNG");
 }
 console.log("Computer Use Nix desktop verified");
 """)
-        assert "Computer Use Nix desktop verified" in screenshot, screenshot
+    assert "Computer Use Nix desktop verified" in screenshot, screenshot
     display_check = 'test "$DISPLAY" = :99' if desktop else 'test -n "$WAYLAND_DISPLAY" && htop --version'
     start = await run_js(r"""
 const r = await mcp.callTool("exec","exec",{
@@ -173,8 +180,7 @@ console.log("desktop-id:" + data.id);
     else:
         raise RuntimeError("No successful command in the guest graphical session")
     checks = "MCP, persistent storage, Chromium and guest exec"
-    if desktop:
-        checks += ", including an XFCE screenshot"
+    checks += ", including an XFCE screenshot" if desktop else ", including a Wayland window screenshot"
     print(checks + " passed.")
 
 
@@ -184,14 +190,14 @@ async def main():
     parser.add_argument("--desktop", action="store_true", help="check the XFCE screenshot and X11 environment")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="stdio MCP command")
     args = parser.parse_args()
-    if args.url:
-        if args.command:
+    if args.command:
+        if args.url:
             parser.error("--url and a stdio command are mutually exclusive")
-        await smoke(http_transport(args.url), desktop=args.desktop)
-    else:
-        command = args.command or ["sudo", "-n", "docker", "exec", "-i", "computer-use", "/bin/computer-use-mcp-js"]
-        async with stdio_transport(command) as exchange:
+        async with stdio_transport(args.command) as exchange:
             await smoke(exchange, desktop=True, unkernel=False)
+    else:
+        url = args.url or "http://127.0.0.1:8080/mcp"
+        await smoke(http_transport(url), desktop=args.desktop or not args.url)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,6 @@
+export const dataDiskFile = 'nixos-computer-use-data.img';
+export const bootImageFile = 'boot-image';
+
 export const defaults = {
   mcpPort: 18081,
   forwards: [],

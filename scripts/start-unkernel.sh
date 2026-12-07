@@ -22,23 +22,35 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 build="$root/build/unkernel"
 state="$root/.state/unkernel"
 runtime="$root/guest/unkernel"
-image="$build/computer-use-image/computer-use.ext4"
+default_image="$build/computer-use-image/computer-use.wasm"
+image="${VIRLAND_GUEST_IMAGE:-$default_image}"
 app="$build/Virland Unkernel.app"
 binary="$app/Contents/MacOS/virland-unkernel-host"
 host="$root/host/Sources"
 
 if [[ "$preparation" != --prepare-host ]]; then
-    if [[ ! -r "$image" ]]; then "$root/scripts/build-unkernel-image.sh"; fi
+    if [[ "$image" == "$default_image" && ! -r "$image" ]]; then "$root/scripts/build-unkernel-image.sh"; fi
+    if [[ ! -r "$image" ]]; then
+        printf 'Could not read the Wasm guest image at %s\n' "$image" >&2
+        exit 1
+    fi
     if ! cmp -s "$runtime/package-lock.json" "$runtime/node_modules/.virland-lock.json"; then
         npm ci --prefix "$runtime" --ignore-scripts --no-audit --no-fund
         cp "$runtime/package-lock.json" "$runtime/node_modules/.virland-lock.json"
     fi
+    nix --extra-experimental-features 'nix-command flakes' build --no-write-lock-file \
+        "$root#desktopOperations" --out-link "$build/desktop-operations"
+    ln -sfn "$build/desktop-operations/desktop.mjs" "$runtime/node_modules/.virland-desktop.mjs"
 fi
 
 umask 077
 mkdir -p "$app/Contents/MacOS"
-sources=("$host/UnkernelHost/main.swift" "$host/VgpuHost/CompositorWindow.swift" "$host/VgpuHost/KeyMap.swift")
-if [[ ! -x "$binary" || ${sources[0]} -nt "$binary" || ${sources[1]} -nt "$binary" || ${sources[2]} -nt "$binary" ]]; then
+sources=("$host/UnkernelHost/"*.swift)
+rebuild=false
+for source in "${sources[@]}"; do
+    if [[ "$source" -nt "$binary" ]]; then rebuild=true; break; fi
+done
+if [[ ! -x "$binary" || "$rebuild" == true ]]; then
     temporary=$(mktemp "$app/Contents/MacOS/.host.XXXXXXXX")
     trap 'rm -f "$temporary"' EXIT
     swiftc -O "${sources[@]}" -o "$temporary"

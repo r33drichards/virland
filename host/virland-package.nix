@@ -6,6 +6,7 @@
   nodejs_24,
   unkernelHost,
   guestImage,
+  desktopOperations,
 }:
 
 let
@@ -20,7 +21,9 @@ buildNpmPackage {
     fileset = lib.fileset.unions [
       (runtime + "/cli.mjs")
       (runtime + "/control.mjs")
+      (runtime + "/desktop.mjs")
       (runtime + "/guest.mjs")
+      (runtime + "/image.mjs")
       (runtime + "/options.mjs")
       (runtime + "/package.json")
       (runtime + "/package-lock.json")
@@ -38,10 +41,11 @@ buildNpmPackage {
     runtime="$out/lib/virland"
     mkdir -p "$runtime" "$out/bin"
     cp -R *.mjs node_modules "$runtime/"
+    ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \
       --add-flags "$runtime/cli.mjs" \
       --set VIRLAND_APP "${unkernelHost}/Applications/Virland Unkernel.app" \
-      --set VIRLAND_GUEST_IMAGE "${guestImage}/computer-use.ext4"
+      --set VIRLAND_GUEST_IMAGE "${guestImage}/computer-use.wasm"
     runHook postInstall
   '';
 

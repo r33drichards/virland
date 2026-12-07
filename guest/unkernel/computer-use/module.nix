@@ -49,14 +49,15 @@ in {
     };
 
     systemd.services.computer-use-desktop = {
-      description = "Computer Use desktop and local tool servers";
+      description = "Computer Use desktop and MCP gateway";
       wantedBy = [ "multi-user.target" ];
       environment = {
         DATA_DIR = dataDir;
         SESSION_MODE = "1";
         XDG_RUNTIME_DIR = "/run/computer-use";
         WEBSOCKIFY_BIND = "127.0.0.1";
-        BROWSER_MCP_BIND_HOST = "127.0.0.1";
+        MCP_V8_BIND_HOST = cfg.mcp.bindAddress;
+        MCP_V8_HTTP_PORT = toString cfg.mcp.port;
       };
       serviceConfig = serviceConfig // {
         ExecStart = "${packages.${system}.runtime}/bin/browser-entrypoint";
@@ -65,23 +66,6 @@ in {
         PrivateTmp = true;
         KillMode = "mixed";
         TimeoutStopSec = "20s";
-      };
-    };
-
-    systemd.services.computer-use-mcp = {
-      description = "Computer Use MCP gateway";
-      wantedBy = [ "multi-user.target" ];
-      requires = [ "computer-use-desktop.service" ];
-      after = [ "computer-use-desktop.service" ];
-      partOf = [ "computer-use-desktop.service" ];
-      environment = {
-        DATA_DIR = dataDir;
-        MCP_V8_BIND_HOST = cfg.mcp.bindAddress;
-        MCP_V8_HTTP_PORT = toString cfg.mcp.port;
-        MCP_V8_ALLOWED_ORIGINS = "http://localhost:${toString cfg.mcp.port},http://127.0.0.1:${toString cfg.mcp.port}";
-      };
-      serviceConfig = serviceConfig // {
-        ExecStart = "${packages.${system}.gateway}/bin/computer-use-mcp-js";
       };
     };
   };

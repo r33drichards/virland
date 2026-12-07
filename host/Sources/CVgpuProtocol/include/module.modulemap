@@ -1,4 +1,0 @@
-module CVgpuProtocol {
-    header "vgpu_protocol_bridge.h"
-    export *
-}

@@ -3,6 +3,7 @@
   pkgs,
   computer-use,
   mcp-exec,
+  gateway,
 }:
 
 let
@@ -16,6 +17,9 @@ let
       "--fuzz=0"
     ];
   };
+  desktopOperations = pkgs.runCommand "virland-desktop-operations" { } ''
+    install -Dm644 ${patched}/browser/desktop.js "$out/desktop.mjs"
+  '';
 
   libnut = pkgs.callPackage ./libnut.nix { };
   browser-mcp = pkgs.buildNpmPackage {
@@ -36,7 +40,9 @@ let
     # locked npm package's source revision on ARM64. Drop the unused
     # native addons and clipboardy's bundled xsel binaries.
     postInstall = ''
-      modules=$out/lib/node_modules/browser-mcp/node_modules
+      app=$out/lib/node_modules/browser-mcp
+      install -m 644 ${./wayland-desktop.mjs} "$app/wayland-desktop.mjs"
+      modules=$app/node_modules
       rm -rf "$modules"/@nut-tree-fork/libnut-{darwin,win32}/build "$modules"/clipboardy/fallbacks
       ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isAarch64 ''
         install -m 755 ${libnut}/libnut.node "$modules"/@nut-tree-fork/libnut-linux/build/Release/libnut.node
@@ -56,6 +62,9 @@ let
 
   # Built from its own package expression and Cargo.lock.
   mcp-exec-pkg = pkgs.callPackage "${mcp-exec}/nix/package.nix" { };
+  exec-server = pkgs.writeShellScriptBin "computer-use-exec" ''
+    exec ${pkgs.bash}/bin/bash ${patched}/browser/exec-server.sh
+  '';
 
   # Only the Xvnc server out of TigerVNC: the package also carries the
   # viewer and its toolkit, which the image has no use for.
@@ -233,14 +242,14 @@ let
       # First: `chromium` is the session's browser.
       session-chromium
       browser-mcp
+      gateway
+      exec-server
       pkgs.caddy
       pkgs.dbus
       desktop
       # exec-server.sh: mcp-exec, and find to prune its old logs.
       mcp-exec-pkg
       pkgs.python3Packages.websockify
-      # Owns the clipboard for files put on it (browser/clipboard.js).
-      pkgs.xclip
       pkgs.xdpyinfo
       # The clipboard operations of desktop_execute (nut.js runs it).
       pkgs.xsel
@@ -267,11 +276,12 @@ let
       export DESKTOP_BASHRC=${upstream}/desktop/bashrc
       export SHELL=${pkgs.bashInteractive}/bin/bash
       export TZDIR=${pkgs.tzdata}/share/zoneinfo
-      export EXEC_SERVER=${upstream}/browser/exec-server.sh
       export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
       export FONTCONFIG_FILE=${fonts-conf}
       exec ${pkgs.bash}/bin/bash ${patched}/browser/entrypoint.sh "$@"
     '';
   };
 in
-runtime
+{
+  inherit desktopOperations runtime;
+}

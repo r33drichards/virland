@@ -1,8 +1,15 @@
 { runtime }:
-{ lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
+  desktopService = "computer-use-desktop.service";
   startDesktop = pkgs.writeShellScript "computer-use-unkernel-session" ''
+    export VIRLAND_TERMINAL_SHELL=${pkgs.zsh}/bin/zsh
     if ${pkgs.gnugrep}/bin/grep -qw 'virland.desktop=1' /proc/cmdline; then
       export XWAYLAND_BIN="${pkgs.xwayland}/bin/Xwayland"
     else
@@ -10,13 +17,83 @@ let
     fi
     exec /usr/lib/kw/bin/wland ${runtime}/bin/browser-entrypoint
   '';
+  runInSession = pkgs.writeShellScript "virland-run-in-session" ''
+    set -e
+    source /run/computer-use/session-env
+    export PATH="$PATH:/run/current-system/sw/bin"
+    export SHELL="$VIRLAND_TERMINAL_SHELL"
+    cd "$HOME"
+    exec "$@"
+  '';
+  openWindow = pkgs.writeShellScriptBin "virland-open" ''
+    set -eu
+    if [[ $# -eq 0 ]]; then
+      echo "Pass a program to open." >&2
+      exit 2
+    fi
+    for attempt in {1..50}; do
+      if [[ -S /run/computer-use/bus && -r /run/computer-use/session-env ]]; then
+        break
+      fi
+      sleep 0.2
+    done
+    if [[ ! -S /run/computer-use/bus || ! -r /run/computer-use/session-env ]]; then
+      echo "The graphical session is not ready." >&2
+      exit 1
+    fi
+    pid=$(systemctl show --property=MainPID --value ${desktopService})
+    if [[ -z "$pid" || "$pid" = 0 ]]; then
+      echo "The graphical session is not running." >&2
+      exit 1
+    fi
+    # Join the session's /data mount and private X11 socket, then drop
+    # privileges before reading its environment or running the program.
+    session=(
+      nsenter --target "$pid" --mount
+      --setuid "$(id -u computer-use)" --setgid "$(id -g computer-use)"
+      -- ${runInSession}
+    )
+    if ! "''${session[@]}" bash -c 'type -P -- "$1" >/dev/null' virland-open "$1"; then
+      echo "Program not available in the graphical session: $1" >&2
+      exit 127
+    fi
+    # A launcher may fork the actual app and exit, as Chromium does.
+    exec systemd-run --quiet --collect --expand-environment=no --service-type=exec \
+      --property=ExitType=cgroup --property=PartOf=${desktopService} \
+      -- "''${session[@]}" "$@"
+  '';
+  desktopPath = ''
+    if [[ "''${XDG_RUNTIME_DIR:-}" == /run/computer-use && -r /run/computer-use/session-env ]]; then
+      virland_session_path=$(${pkgs.bash}/bin/bash -c 'source /run/computer-use/session-env && printf "%s" "$PATH"')
+      if [[ -n "$virland_session_path" && "$PATH" != "$virland_session_path" && "$PATH" != "$virland_session_path":* ]]; then
+        export PATH="$virland_session_path:$PATH"
+      fi
+      unset virland_session_path
+    fi
+  '';
 in
 {
+  imports = [ ../home/linux.nix ];
+
   boot.isContainer = true;
   boot.initrd.systemd.enable = false;
-  boot.nixStoreMountOpts = [];
+  boot.nixStoreMountOpts = [ ];
   system.stateVersion = "26.05";
-  environment.systemPackages = [ pkgs.htop ];
+  nix.settings.experimental-features = [
+    "nix-command"
+    "flakes"
+  ];
+  environment.systemPackages = [
+    openWindow
+    pkgs.codex
+    pkgs.htop
+  ];
+  environment.etc."codex/config.toml".text = ''
+    [mcp_servers.computer-use]
+    url = "http://127.0.0.1:${toString config.services.computer-use.mcp.port}/mcp"
+  '';
+  programs.bash.interactiveShellInit = desktopPath;
+  programs.zsh.interactiveShellInit = desktopPath;
   networking = {
     hostName = "computer-use";
     useDHCP = false;
@@ -36,9 +113,11 @@ in
   };
 
   systemd.services.computer-use-desktop = {
-    path = [ pkgs.foot pkgs.htop ];
+    environment.MCP_V8_EXECUTION_TIMEOUT = "90";
+    path = [
+      pkgs.foot
+      pkgs.htop
+    ];
     serviceConfig.ExecStart = lib.mkForce (toString startDesktop);
   };
-
-  systemd.services.computer-use-mcp.environment.MCP_V8_EXECUTION_TIMEOUT = "90";
 }

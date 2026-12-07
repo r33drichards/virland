@@ -1,14 +1,20 @@
-{ closureInfo, e2fsprogs, fetchurl, gnutar, guest, runCommand }:
+{ closureInfo, erofs-utils, fetchurl, gnutar, guest, nodejs_24, runCommand }:
 
 let
   inherit (guest.config.system.build) toplevel;
   closure = closureInfo { rootPaths = [ toplevel ]; };
+  npmLock = builtins.fromJSON (builtins.readFile ../package-lock.json);
+  sdk = npmLock.packages."node_modules/unkernel";
+  kernelPackage = fetchurl { url = sdk.resolved; hash = sdk.integrity; };
   relay = fetchurl {
     url = "https://github.com/pithings/wland/releases/download/v0.1.0-261125-0023837/wlandr-link-linux-arm64.tar.gz";
     hash = "sha256-E1tMxpmWqe5EPO2otxIsLZ7ekQHvOMjbYalHdWNrqt0=";
   };
-in runCommand "computer-use-nixos-unkernel" {
-  nativeBuildInputs = [ e2fsprogs gnutar ];
+in runCommand "computer-use-nixos-wasm" {
+  __structuredAttrs = true;
+  # All store references in the image resolve inside the guest filesystem.
+  unsafeDiscardReferences.out = true;
+  nativeBuildInputs = [ erofs-utils gnutar nodejs_24 ];
 } ''
   set -o pipefail
   mkdir -p "$out" root/{bin,data,dev,etc,nix/store,proc,root,run,sys,tmp,usr/lib/kw,usr/local/sbin}
@@ -31,13 +37,23 @@ in runCommand "computer-use-nixos-unkernel" {
   tar -xzf ${relay} -C root/usr/lib/kw wlandr
   chmod 755 root/usr/lib/kw/wlandr
 
-  sed 's|^/||' ${closure}/store-paths > store-paths
-  size=$(cat ${closure}/total-nar-size)
-  # Leave room for block rounding and ext4 metadata beyond the NAR size.
-  size_mib=$(((size + 1048575) / 1048576))
-  truncate -s "$((size_mib + size_mib / 4 + 512))M" "$out/computer-use.ext4"
-  tar --numeric-owner --owner=0 --group=0 \
-    --transform 'flags=rSh;s|~nix~case~hack~[[:digit:]]\+||g' \
-    -cf - -C root . -C / -T "$PWD/store-paths" |
-    mke2fs -q -F -L kwroot -t ext4 -m 0 -E root_owner=0:0 -d - "$out/computer-use.ext4"
+  tar -xOf ${kernelPackage} package/dist/unkernel.wasm > kernel.wasm
+  image="$out/computer-use.wasm"
+  offset=$(node ${../image.mjs} offset kernel.wasm)
+  # Unkernel's EROFS driver needs Zstandard with its flat memory mappings.
+  image_args=(--offset="$offset" --tar=f --quiet --workers=2 --async-queue-limit=16
+    -b4096 -zzstd -C 65536 -L kwroot -T 0 -U clear)
+  tar --numeric-owner --owner=0 --group=0 -cf - -C root . |
+    mkfs.erofs "''${image_args[@]}" "$image"
+
+  # EROFS spools tar file contents before compression. Add the closure in
+  # batches to bound space while restoring case-sensitive names from Nix.
+  sed 's|^/||' ${closure}/store-paths | split -l 64 - store-paths-
+  for paths in store-paths-*; do
+    tar --numeric-owner --owner=0 --group=0 \
+      --transform 'flags=rSh;s|~nix~case~hack~[[:digit:]]\+||g' \
+      -cf - -C / -T "$PWD/$paths" |
+      mkfs.erofs "''${image_args[@]}" --incremental=data "$image"
+  done
+  node ${../image.mjs} finish kernel.wasm "$image"
 ''

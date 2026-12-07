@@ -19,9 +19,10 @@
     let
       guest = import ./guest/unkernel/computer-use/outputs.nix inputs;
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      inherit (guest.packages.aarch64-linux) desktopOperations;
       unkernelHost = pkgs.callPackage ./host/unkernel-app.nix { };
       virland = pkgs.callPackage ./host/virland-package.nix {
-        inherit unkernelHost;
+        inherit desktopOperations unkernelHost;
         guestImage = guest.packages.aarch64-darwin.unkernelImage;
       };
       cliApp = {
@@ -34,7 +35,7 @@
       inherit (guest) nixosModules;
       packages = guest.packages // {
         aarch64-darwin = guest.packages.aarch64-darwin // {
-          inherit unkernelHost virland;
+          inherit desktopOperations unkernelHost virland;
           default = virland;
         };
       };

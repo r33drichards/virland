@@ -1,22 +1,21 @@
 # NixOS with Unkernel on macOS
 
 Virland can open NixOS Wayland apps in separate macOS windows. The guest
-includes a foot terminal, Chromium, `htop`, and a Computer Use MCP server.
+includes a foot terminal, Chromium, `htop`, Codex, and a Computer Use MCP server.
 
 ## Install
 
-Use an Apple Silicon Mac with Nix configured with an `aarch64-linux` builder.
-The flake packages the CLI, native Mac app, Node dependencies, and NixOS
-guest image. The first build downloads Linux packages and writes a
-multi-gigabyte ext4 image.
+Use an Apple Silicon Mac with Nix. Configure an `aarch64-linux` builder to
+build any guest packages missing from the Nix cache. The flake packages the
+CLI, native Mac app, Node dependencies, and Wasm guest image. The build embeds
+the NixOS closure in `computer-use.wasm`.
 
 ```sh
-nix profile add github:r33drichards/virland#virland
+nix profile add .#virland
 virland list
 ```
 
-Use `nix run github:r33drichards/virland#virland -- list --json` to run
-the CLI directly from the flake.
+Use `nix run .#virland -- list --json` to run the CLI directly from the flake.
 
 ## Launch from a checkout
 
@@ -40,9 +39,15 @@ a Chromium window. Use the Mac's **Window** menu to switch between apps.
 Close individual apps with their window controls, or quit **Virland
 Unkernel** with Command-Q to shut the guest down.
 
-The MCP URL is `http://127.0.0.1:18081/mcp`. The server uses Streamable HTTP.
-Override the local MCP port if you already have a session on 18081. Add
-`--forward` once per additional guest service you want to reach.
+Use Command-C and Command-V to copy and paste text between a guest window and
+the Mac. In a terminal inside XFCE, use Command-Shift-C and Command-Shift-V.
+Hold Shift while dragging text in foot when a terminal program is using the
+mouse.
+
+The MCP-JS gateway uses Streamable HTTP at `http://127.0.0.1:8080/mcp`
+inside the guest and `http://127.0.0.1:18081/mcp` on the Mac by default.
+Override the Mac port if 18081 is already in use. Add `--forward` once per
+additional guest service you want to reach.
 
 ```sh
 scripts/start-unkernel.sh --mcp-port 18083 --forward 18084:3000
@@ -67,14 +72,60 @@ virland exec work -t
 
 `create` assigns an available MCP port and saves the settings. Each instance
 gets its own writable disk on first boot. A guest shows native windows by
-default. Pass `--headless` to `create` to run its services without displaying
-those windows. Use `list --json` or `inspect` to look up endpoints and state
-paths programmatically.
+default. Pass `--headless` to `create` to start with its windows detached.
+Use `list --json` or `inspect` to look up endpoints and state paths
+programmatically.
+
+Guest Codex uses the gateway automatically under the name `computer-use`.
+If a persistent home has an older entry on port 8081, update it from the
+guest shell and start a new Codex session.
+
+```sh
+codex mcp add computer-use --url http://127.0.0.1:8080/mcp
+```
+
+From the Mac, use the MCP URL shown by `virland list`. Call the guest
+tools through `run_js`. Use `mcp.listTools()` to discover them and
+`mcp.callTool("browser", "browser_execute", args)` or
+`mcp.callTool("exec", "exec", args)` to run them.
 
 `exec` runs as the guest's `computer-use` account and returns the command's
 exit status. It streams piped input and keeps stdout and stderr separate.
 `-t` starts an interactive terminal. Pass `--user root` to run as guest
 root and `--cwd` to set the working directory.
+
+```sh
+virland exec work -t -- codex
+virland open work foot
+virland open work chromium --new-window about:blank
+virland open work --headless -- foot --title 'Background terminal'
+virland windows work
+virland attach work c1s3
+virland detach work c1s3
+```
+
+`open` launches programs in the guest's graphical session. They can keep
+running after the command returns. `open --headless` starts Wayland apps on a
+guest display whose windows start detached. An app that reuses an existing
+process can open on that process's display.
+
+`windows` shows the IDs and attachment state of guest windows. Use
+`windows --json` for structured output. `attach` shows a window on the Mac,
+and `detach` hides it while the guest app keeps running. `connect` also
+attaches a window. When you start a `--headless` guest from a macOS graphical
+login, you can attach its windows later. You can detach and attach the whole
+XFCE desktop using its window ID.
+
+The NixOS profile applies the vendored Zsh, Oh My Zsh, and Atuin settings
+from `~/darwin`. It creates a writable `~/.zshrc` for local additions the
+first time the guest starts.
+
+Guests have the Nix CLI and flakes enabled. To add a package to your guest's
+user profile, run this in the guest terminal.
+
+```sh
+nix profile add nixpkgs#tmux
+```
 
 ```sh
 virland stop work
@@ -97,20 +148,108 @@ use a specific state directory with either CLI. Each managed instance in
 `instances/NAME/` has a private Unix socket for lifecycle requests and
 uses Unkernel's vsock terminal service for guest commands.
 
+### Disk snapshots
+
+```sh
+virland stop work
+virland snapshot work before-update
+virland snapshots work
+virland restore work before-update
+virland start work
+```
+
+Snapshots under `snapshots/NAME/LABEL/` preserve the writable disk and instance
+settings. A version 2 `snapshot.json` records the Wasm image in
+`config.wasmImage`. Virland records the image used at boot and pins its Nix
+store path when saving a snapshot. The writable disk uses an APFS clone when
+available. Restore requires a version 2 manifest and its Wasm image.
+
+Stop the instance before taking a snapshot or restoring in place. Restore
+archives the previous state under `deleted/` and leaves the restored instance
+stopped. `virland start` boots a fresh guest from the saved disk and Wasm image.
+Snapshots are listed by original instance name even after that instance is
+deleted. Use `snapshots NAME --json` for structured output.
+
+```sh
+virland restore work before-update --as work-copy --forward 18101:3000
+virland start work-copy
+```
+
+Restoring under a new name works while the original instance is running. By
+default the copy gets a free MCP port. Use `--forward` to set its extra
+forwards. Restore accepts the same options as `create` and `update`.
+
+### Back up and recover a snapshot
+
+An off-machine backup needs `snapshot.json`, `nixos-computer-use-data.img`, and
+the `.wasm` file referenced by `config.wasmImage`. Save the Wasm file alongside
+the snapshot, since the manifest's absolute path belongs to the original Mac.
+With `jq` installed, package the `work/before-update` snapshot with its image.
+
+```sh
+state="${VIRLAND_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/virland}"
+snapshot="$state/snapshots/work/before-update"
+image=$(jq -er '.config.wasmImage' "$snapshot/snapshot.json")
+tar -cf work-before-update.tar \
+  -C "$snapshot" snapshot.json nixos-computer-use-data.img \
+  -C "$(dirname "$image")" "$(basename "$image")"
+```
+
+On the recovery Mac, extract into a new snapshot directory, move the image
+into Virland's `images/` directory, and update the manifest to use its local
+path. Then restore to a new instance and boot it.
+
+```sh
+state="${VIRLAND_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/virland}"
+mkdir -p "$state"
+state=$(cd "$state" && pwd -P)
+snapshot="$state/snapshots/work/before-update"
+mkdir -p "$(dirname "$snapshot")" "$state/images"
+mkdir "$snapshot"
+tar -xf work-before-update.tar -C "$snapshot"
+image_name=$(jq -er '.config.wasmImage | split("/") | last' "$snapshot/snapshot.json")
+image_dir=$(mktemp -d "$state/images/recovered.XXXXXX")
+image="$image_dir/$image_name"
+mv "$snapshot/$image_name" "$image"
+jq --arg image "$image" '.config.wasmImage = $image' \
+  "$snapshot/snapshot.json" > "$snapshot/snapshot.json.new"
+mv "$snapshot/snapshot.json.new" "$snapshot/snapshot.json"
+
+virland restore work before-update --as work-recovered
+virland start work-recovered
+```
+
+### Desktop automation
+
+In rootless mode, `desktop_execute` views and controls a guest Wayland
+window. Call `getWindows` through `run_js` for the same window IDs used by
+the CLI, then pass `windowId` to select one. Omitting it selects the focused
+guest window. Screenshots and input share window-relative coordinates.
+Detached windows remain available to the tool, and the automation pointer
+appears in screenshots and attached Mac windows.
+
+```js
+await mcp.callTool("browser", "desktop_execute", {
+  windowId: "hc1s3",
+  operations: [{ type: "screen.grab" }],
+});
+```
+
 ### Full desktop
 
 Use `--desktop` for a single XFCE desktop window and the X11
-`desktop_execute` tool (screen, mouse and keyboard). Quit the running
-Virland Unkernel session before changing modes.
+`desktop_execute` tool (screen, mouse and keyboard). Set the mode when
+creating an instance or update it while the instance is stopped.
 
 ```sh
-scripts/start-unkernel.sh --desktop
-python3 guest/unkernel/computer-use/smoke.py --desktop --url http://127.0.0.1:18081/mcp
+virland create desktop --desktop
+virland start desktop
+virland list
 ```
 
-In the default rootless mode, `browser_execute` and guest command execution
-are available over MCP. The X11 desktop tool is available in full desktop
-mode. Use the native windows for pointer and keyboard input in rootless mode.
+In full desktop mode, call `mcp.callTool("browser", "desktop_execute", args)`
+through the same gateway. Combine `--desktop` and `--headless` to keep
+desktop automation available while XFCE starts detached.
 
 ## How it works
 
@@ -125,15 +264,16 @@ foot / Chromium -> Wayland -> wlandr --vsock--> wland in Node
 systemd -> Computer Use MCP :8080 <--- vsock <--- 127.0.0.1:18081
 ```
 
-**Boot.** The launcher pins the Unkernel SDK at `0.3.0-261202-b033dc7` and
-starts its Linux kernel from `unkernel.wasm`. The default guest has four
-CPUs and 3 GiB of memory. The SDK's bundled initramfs mounts
-`computer-use.ext4` from the flake as the read-only `kwroot` disk. A
-small boot script sets up Unkernel's networking and enters NixOS stage 2.
-The guest uses Unkernel's host DNS forwarder at `10.0.2.3`.
+**Boot.** `computer-use.wasm` contains the kernel and boot assets from the
+pinned Unkernel SDK and a Zstandard-compressed EROFS filesystem in a custom
+section. Virland passes the executable bytes to the Unkernel worker and
+exposes the filesystem as a read-only block disk through a private loopback
+range reader. The initramfs mounts the `kwroot` volume, and the boot script
+sets up networking and enters NixOS stage 2. The default guest has four CPUs
+and 3 GiB of memory. Its DNS forwarder is `10.0.2.3`.
 
-**Windows.** A guest systemd service starts the wland relay and the Computer
-Use browser and command servers. In rootless mode, foot and Chromium connect
+**Windows.** A guest systemd service starts the wland relay, the graphical
+session, and the MCP-JS gateway. In rootless mode, foot and Chromium connect
 as Wayland clients. Chromium uses the compositor's frame, so its window
 controls come from AppKit. The relay sends Wayland over vsock and refers to
 guest shared-memory buffers by handle. On the Mac, Node maps those buffers
@@ -145,10 +285,13 @@ evdev key events back with the toplevel ID. Wland handles placement and input
 delivery in the guest. In desktop mode the exported toplevel is the rootful
 Xwayland output, with XFCE and Chromium sharing its X11 display.
 
-**MCP.** Computer Use runs as native NixOS services. The gateway on guest
-port 8080 calls the browser and shell tools on guest loopback. Browser commands
-drive the same Chromium profile through its loopback DevTools connection.
-The Node launcher connects each Mac TCP listener to its guest port over vsock.
+**MCP.** The gateway on guest port 8080 starts the browser and exec workers
+with private stdio pipes. The workers inherit the graphical session's browser
+profile, display, and home directory. Browser commands drive the same
+Chromium through its loopback DevTools connection. The Node launcher connects
+each Mac TCP listener to its guest port over vsock. The rootless desktop worker
+uses a private vsock connection for frame capture and input on the guest's
+Wayland compositor.
 
 **State.** Each instance has a writable `nixos-computer-use-data.img` in
 its state directory. It holds the guest overlay, including Chromium's profile
@@ -158,22 +301,27 @@ Installing an updated flake reuses the disk when you next start the instance.
 
 **Rendering.** Unkernel can expose software Wayland buffers as shared views
 to the Node compositor. The RGBA composition and the pipe to the macOS host
-copy pixels. Virland's QEMU path implements its separate zero-copy
-DMA-BUF/Metal transport.
+copy pixels.
 
 ## Rebuild and reuse the guest
 
-The root flake fetches the pinned Computer Use source, applies the browser
-patch, and builds the NixOS closure into an ext4 image. It exposes
-`nixosModules.default` for native services and `nixosModules.docker` for
-the separate Docker deployment. Build either artifact from a checkout.
+The flake fetches the pinned Computer Use source and Linux kernel bundle,
+then packs the NixOS closure into the Wasm image. Build it from a checkout.
 
 ```sh
 nix build .#unkernelImage
-nix build .#packages.aarch64-linux.imageStream
 ```
 
 The source launcher uses `scripts/build-unkernel-image.sh` to link the
 image into `build/unkernel`. It logs guest startup and port forwarding
 to `build/unkernel/guest.log`. Managed instances log to `guest.log` in
 their own directories.
+
+Run the snapshot smoke test on an Apple Silicon Mac with `jq` installed.
+It creates a disposable guest, saves a file, restores a snapshot, and checks
+the saved file and forwarded MCP endpoint after boot.
+
+```sh
+virland_build=$(nix build .#virland --no-link --print-out-paths)
+scripts/test-unkernel.sh "$virland_build/bin/virland"
+```
