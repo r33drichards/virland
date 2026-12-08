@@ -1,5 +1,6 @@
 export const dataDiskFile = 'nixos-computer-use-data.img';
 export const bootImageFile = 'boot-image';
+export const linuxHost = process.platform === 'linux';
 
 export const defaults = {
   mcpPort: 18081,
@@ -7,7 +8,7 @@ export const defaults = {
   cpus: 4,
   memoryMiB: 3072,
   desktop: false,
-  headless: false,
+  headless: linuxHost,
 };
 
 function positiveInteger(value, label) {
@@ -67,6 +68,7 @@ export function parseOptions(args, base = defaults) {
         throw new Error(`Unknown option: ${flag}`);
     }
   }
+  if (linuxHost && !options.headless) throw new Error('Linux guests run headless. Native windows require an Apple Silicon Mac');
   const hostPorts = mappings(options).map(([host]) => host);
   if (new Set(hostPorts).size !== hostPorts.length) throw new Error('Each forwarded host port must be unique');
   return options;

@@ -7,7 +7,9 @@ export const controlSocket = 'control.sock';
 export const guestPath = '/run/wrappers/bin:/run/current-system/sw/bin:/run/kw/bin:/usr/bin:/bin';
 
 export function messages(socket) {
-  return createInterface({ input: socket, crlfDelay: Infinity });
+  const lines = createInterface({ input: socket, crlfDelay: Infinity });
+  socket.once('close', () => lines.close());
+  return lines;
 }
 
 export async function sendMessage(socket, message, signal) {
@@ -80,7 +82,7 @@ async function serveExec(vm, request, socket, lines, signal) {
   }
 }
 
-// The Swift launcher holds the data disk flock before entering this process.
+// The launcher holds the data disk flock before entering this process.
 // Only the disk owner may remove a socket left by an earlier process.
 export async function listenControl({ status, getVm, windows, setAttached, openDetached, stop }) {
   await rm(controlSocket, { force: true });

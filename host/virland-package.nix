@@ -1,16 +1,31 @@
 {
   lib,
+  stdenv,
   buildNpmPackage,
   importNpmLock,
   makeBinaryWrapper,
   nodejs_24,
-  unkernelHost,
-  guestImage,
+  coreutils,
+  util-linux,
+  unkernelHost ? null,
+  guestImage ? null,
   desktopOperations,
 }:
 
 let
   runtime = ../guest/unkernel;
+  hostArgs =
+    if stdenv.hostPlatform.isLinux then
+      [ "--prefix" "PATH" ":" (lib.makeBinPath [ coreutils util-linux ]) ]
+    else
+      [
+        "--set"
+        "VIRLAND_APP"
+        "${unkernelHost}/Applications/Virland Unkernel.app"
+        "--set"
+        "VIRLAND_GUEST_IMAGE"
+        "${guestImage}/computer-use.wasm"
+      ];
 in
 buildNpmPackage {
   pname = "virland";
@@ -24,6 +39,7 @@ buildNpmPackage {
       (runtime + "/desktop.mjs")
       (runtime + "/disk.mjs")
       (runtime + "/guest.mjs")
+      (runtime + "/host.mjs")
       (runtime + "/image.mjs")
       (runtime + "/options.mjs")
       (runtime + "/package.json")
@@ -44,15 +60,13 @@ buildNpmPackage {
     cp -R *.mjs node_modules "$runtime/"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \
-      --add-flags "$runtime/cli.mjs" \
-      --set VIRLAND_APP "${unkernelHost}/Applications/Virland Unkernel.app" \
-      --set VIRLAND_GUEST_IMAGE "${guestImage}/computer-use.wasm"
+      --add-flags "$runtime/cli.mjs" ${lib.escapeShellArgs hostArgs}
     runHook postInstall
   '';
 
   meta = {
-    description = "Manage Unkernel guests and their native macOS windows";
+    description = "Manage Unkernel guests on Linux and macOS";
     mainProgram = "virland";
-    platforms = [ "aarch64-darwin" ];
+    platforms = [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ];
   };
 }

@@ -15,7 +15,7 @@ import { guestPath, listenControl } from './control.mjs';
 import { startDesktopBridge } from './desktop.mjs';
 import { checkInstanceDisk, stampDataDisk } from './disk.mjs';
 import { openGuestImage } from './image.mjs';
-import { bootImageFile, dataDiskFile, mappings, parseOptions } from './options.mjs';
+import { bootImageFile, dataDiskFile, linuxHost, mappings, parseOptions } from './options.mjs';
 
 const [imagePath, statePath, ...arguments_] = process.argv.slice(2);
 const managed = arguments_[0] === '--managed';
@@ -336,7 +336,7 @@ let media;
 try {
   const options = parseOptions(managed ? arguments_.slice(1) : arguments_);
   const { desktop: desktopMode, headless, memoryMiB, cpus } = options;
-  showFrames = !headless || process.env.VIRLAND_WINDOW_HOST === '1';
+  showFrames = !linuxHost && (!headless || process.env.VIRLAND_WINDOW_HOST === '1');
   if (!image || !existsSync(image) || !stateDirectory) {
     throw new Error('Start the guest with scripts/start-unkernel.sh');
   }

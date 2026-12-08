@@ -1,4 +1,4 @@
-# NixOS with Unkernel on macOS
+# NixOS with Unkernel
 
 Virland can open NixOS Wayland apps in separate macOS windows. The guest
 includes a foot terminal, Chromium, `htop`, Codex, and a Computer Use MCP server.
@@ -16,6 +16,29 @@ virland list
 ```
 
 Use `nix run .#virland -- list --json` to run the CLI directly from the flake.
+
+## Run headless on Linux
+
+On x86_64 or AArch64 Linux, install the CLI and supply an existing
+`computer-use.wasm` from a Virland build or from a portable snapshot.
+
+```sh
+nix profile add .#virland
+virland create work --wasm-image /path/to/computer-use.wasm
+virland start work
+virland exec work -- uname -m
+virland inspect work
+```
+
+Linux instances start headless and expose the MCP endpoint shown by
+`virland inspect`. The guest reports `aarch64` because Unkernel runs AArch64
+guest programs on both Linux host architectures. Use `virland stop work` to
+shut it down. The native window commands run on Apple Silicon Macs.
+
+Extract a backup into your Linux Virland state directory and follow the
+[recovery instructions below](#back-up-and-recover-a-snapshot). Portable
+snapshots supply their own image. For a v1 backup, pass an existing Wasm
+image to `virland restore` with `--wasm-image`.
 
 ## Launch from a checkout
 
@@ -145,12 +168,13 @@ allocated bytes for its disk and any bundled Wasm image. The reported
 allocation can include blocks shared by APFS clones. Add `--json` for paths
 and byte counts in JSON.
 
-The installed CLI keeps its state at `~/.local/state/virland`, or under
-`$XDG_STATE_HOME/virland` when set. The source CLI at `scripts/virland`
-defaults to `.state/unkernel` in the checkout. Set `VIRLAND_STATE_DIR` to
-use a specific state directory with either CLI. Each managed instance in
-`instances/NAME/` has a private Unix socket for lifecycle requests and
-uses Unkernel's vsock terminal service for guest commands.
+The installed CLI and the Linux source launcher keep state at
+`~/.local/state/virland`, or under `$XDG_STATE_HOME/virland` when set.
+The macOS source launcher at `scripts/virland` defaults to `.state/unkernel`
+in the checkout. Set `VIRLAND_STATE_DIR` to use a specific state directory.
+Each managed instance in `instances/NAME/` has a private Unix socket for
+lifecycle requests and uses Unkernel's vsock terminal service for guest
+commands.
 
 ### Disk snapshots
 
@@ -165,12 +189,16 @@ virland start work
 Each snapshot under `snapshots/NAME/LABEL/` contains `snapshot.json`,
 `nixos-computer-use-data.img`, and `computer-use.wasm`. The version 2 manifest
 references the bundled image by filename and records the data disk's size,
-SHA-256, and format version. Virland clones both files on APFS when possible.
-An image on another volume needs space for a full copy.
+SHA-256, and format version. Virland uses APFS clones on macOS and reflinks
+on Linux when the filesystem supports them. Linux copies preserve sparse
+regions of the writable disk. Budget space for the allocated blocks when
+cloning across filesystems or using a filesystem without reflinks.
 
 Stop the instance before taking a snapshot or restoring in place. Restore
-verifies the disk before archiving any previous state under `deleted/`. It
-copies the disk and Wasm image into the restored instance directory.
+verifies the disk before archiving any previous state under `deleted/`.
+In-place restore on Linux requires atomic directory exchange on the state
+filesystem. Restore copies the disk and Wasm image into the restored
+instance directory.
 `virland start` then boots the stopped instance using those files.
 Snapshots are listed by original instance name even after that instance is
 deleted. Use `snapshots NAME --json` for structured output.
@@ -195,7 +223,7 @@ tar -cf work-before-update.tar -C "$snapshot" \
   snapshot.json nixos-computer-use-data.img computer-use.wasm
 ```
 
-On the recovery Mac, extract into a new snapshot directory and restore from
+On the recovery host, extract into a new snapshot directory and restore from
 it. Set `VIRLAND_STATE_DIR` to the directory you use for the extraction.
 
 ```sh
@@ -300,7 +328,7 @@ Xwayland output, with XFCE and Chromium sharing its X11 display.
 with private stdio pipes. The workers inherit the graphical session's browser
 profile, display, and home directory. Browser commands drive the same
 Chromium through its loopback DevTools connection. The Node launcher connects
-each Mac TCP listener to its guest port over vsock. The rootless desktop worker
+each host TCP listener to its guest port over vsock. The rootless desktop worker
 uses a private vsock connection for frame capture and input on the guest's
 Wayland compositor.
 
@@ -330,11 +358,17 @@ image into `build/unkernel`. It logs guest startup and port forwarding
 to `build/unkernel/guest.log`. Managed instances log to `guest.log` in
 their own directories.
 
-Run the snapshot smoke test on an Apple Silicon Mac with `jq` installed.
-It verifies portable restore, version 1 recovery, disk integrity checks,
-archive reporting, and the saved file and forwarded MCP endpoint after boot.
+Run the snapshot smoke test on Linux or an Apple Silicon Mac with `jq` and
+`curl` installed. It verifies portable restore, version 1 recovery, disk
+integrity checks, archive reporting, and the forwarded MCP endpoint.
 
 ```sh
 virland_build=$(nix build .#virland --no-link --print-out-paths)
 scripts/test-unkernel.sh "$virland_build/bin/virland"
+```
+
+On Linux, pass an existing image as the second argument.
+
+```sh
+scripts/test-unkernel.sh "$virland_build/bin/virland" /path/to/computer-use.wasm
 ```

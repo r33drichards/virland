@@ -2,7 +2,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
@@ -11,25 +11,29 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { connectControl, controlSocket, messages, sendMessage } from './control.mjs';
 import { checkDiskMetadata, checkInstanceDisk, dataDiskInfo, stampDataDisk } from './disk.mjs';
+import { dataLockFile, diskTools, spawnDetached, withFlock } from './host.mjs';
 import { checkGuestImage } from './image.mjs';
-import { bootImageFile, dataDiskFile, defaults, mappings, parseOptions } from './options.mjs';
+import { bootImageFile, dataDiskFile, defaults, linuxHost, mappings, parseOptions } from './options.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const build = join(repo, 'build/unkernel');
-const installed = Boolean(process.env.VIRLAND_APP && process.env.VIRLAND_GUEST_IMAGE);
-const defaultState = installed
-  ? join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'virland')
-  : join(repo, '.state/unkernel');
+const prepareMac = !linuxHost && !(process.env.VIRLAND_APP && process.env.VIRLAND_GUEST_IMAGE);
+const defaultState = prepareMac
+  ? join(repo, '.state/unkernel')
+  : join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'virland');
 const stateRoot = resolve(process.env.VIRLAND_STATE_DIR || defaultState);
 const app = process.env.VIRLAND_APP || join(build, 'Virland Unkernel.app');
-const guestImage = process.env.VIRLAND_GUEST_IMAGE || join(build, 'computer-use-image/computer-use.wasm');
 const binary = join(app, 'Contents/MacOS/virland-unkernel-host');
+const disks = diskTools(binary);
 const prepareScript = join(repo, 'scripts/start-unkernel.sh');
 const guestScript = fileURLToPath(new URL('./guest.mjs', import.meta.url));
 const registry = 'instances';
 const snapshotVersion = 2;
 const snapshotImageFile = 'computer-use.wasm';
 const invocationDirectory = process.cwd();
+const guestImage = process.env.VIRLAND_GUEST_IMAGE
+  ? resolve(invocationDirectory, process.env.VIRLAND_GUEST_IMAGE)
+  : linuxHost ? undefined : join(build, 'computer-use-image', snapshotImageFile);
 const namePattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const execute = promisify(execFile);
 
@@ -56,6 +60,7 @@ function usage() {
   connect NAME WINDOW_ID            Alias for attach
 
 Options for create, update and restore
+  --wasm-image PATH                 Select an image for create, update or legacy restore
   --mcp-port PORT                   Host port, assigned automatically on create
   --forward HOST:GUEST              Set extra forwards, repeat for multiple ports
   --clear-forwards                  Remove extra forwards
@@ -89,7 +94,7 @@ function instanceImage(config) {
 async function loadConfig(name, missingOk = false) {
   try {
     const config = JSON.parse(await readFile(join(instancePath(name), 'config.json'), 'utf8'));
-    return { ...config, name };
+    return { ...config, name, ...(linuxHost ? { headless: true } : {}) };
   } catch (error) {
     if (missingOk && error.code === 'ENOENT') return null;
     if (error.code === 'ENOENT') throw new Error(`No instance named "${name}"`);
@@ -105,6 +110,8 @@ async function configs() {
 }
 
 async function withRegistryLock(action) {
+  const busy = 'Another Virland command is changing the instance registry';
+  if (linuxHost) return withFlock(join(registry, '.registry.lock'), 15, busy, action);
   // shlock supplies atomic acquisition and reclaims the lock if a CLI
   // process died. The managed guests keep their own disk flock.
   const path = join(registry, '.lock');
@@ -113,7 +120,7 @@ async function withRegistryLock(action) {
     const result = spawnSync('/usr/bin/shlock', ['-f', path, '-p', String(process.pid)]);
     if (result.error) throw result.error;
     if (result.status === 0) break;
-    if (Date.now() >= deadline) throw new Error('Another Virland command is changing the instance registry');
+    if (Date.now() >= deadline) throw new Error(busy);
     await delay(150);
   }
   try {
@@ -123,14 +130,18 @@ async function withRegistryLock(action) {
   }
 }
 
-async function controlRequest(name, type, fields = {}, timeout = 5000) {
-  let socket;
+async function connectInstance(name) {
   try {
-    socket = await connectControl(join(instancePath(name), controlSocket));
+    return await connectControl(join(instancePath(name), controlSocket));
   } catch (error) {
     if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') return null;
     throw error;
   }
+}
+
+async function controlRequest(name, type, fields = {}, timeout = 5000) {
+  const socket = await connectInstance(name);
+  if (!socket) return null;
   const signal = AbortSignal.timeout(timeout);
   const reader = messages(socket);
   signal.addEventListener('abort', () => socket.destroy(), { once: true });
@@ -146,6 +157,7 @@ async function controlRequest(name, type, fields = {}, timeout = 5000) {
       }
       return response;
     }
+    if (signal.aborted) throw new Error(`Timed out waiting for "${name}" to respond`);
     throw new Error(`No response from "${name}"`);
   } finally {
     socket.destroy();
@@ -245,13 +257,13 @@ async function saveConfig(config, creating) {
 }
 
 async function prepareDiskTools() {
-  if (!installed) await execute(prepareScript, ['--prepare-host'], { cwd: repo });
+  if (prepareMac) await execute(prepareScript, ['--prepare-host'], { cwd: repo });
 }
 
 async function copyWasmImage(source, directory) {
   const copy = join(directory, snapshotImageFile);
   await checkGuestImage(source);
-  await execute(binary, ['--clone-image', source, copy]);
+  await disks.clone(source, copy);
   await checkGuestImage(copy);
 }
 
@@ -292,7 +304,7 @@ async function takeSnapshot(name, label) {
     const temporary = await mkdtemp(join(parent, '.new-'));
     try {
       const copiedDisk = join(temporary, dataDiskFile);
-      await execute(binary, ['--clone-guest-disk', disk, copiedDisk]);
+      await disks.cloneGuest(disk, copiedDisk);
       const dataDisk = { formatVersion, ...await dataDiskInfo(copiedDisk, { digest: true }) };
       await copyWasmImage(lastBoot, temporary);
       const snapshot = {
@@ -337,13 +349,13 @@ async function listSnapshots(name, json) {
   }
 }
 
-function restoreOptions(args) {
+function commandOptions(args, restoring = false) {
   const instanceOptions = [];
   let target;
   let image;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
-    if (flag === '--as') {
+    if (flag === '--as' && restoring) {
       if (target) throw new Error('Specify --as once');
       target = instanceName(args[++i]);
     } else if (flag === '--wasm-image') {
@@ -392,7 +404,7 @@ async function restoreSource(name, label, suppliedImage) {
 }
 
 async function restoreSnapshot(name, label, args) {
-  const { target: newName, image, instanceOptions } = restoreOptions(args);
+  const { target: newName, image, instanceOptions } = commandOptions(args, true);
   const target = newName ?? name;
   await withRegistryLock(async () => {
     const snapshot = await restoreSource(name, label, image);
@@ -404,6 +416,7 @@ async function restoreSnapshot(name, label, args) {
       if (await controlRequest(target, 'status')) throw new Error(`Stop "${target}" before restoring a disk snapshot`);
     }
     const base = { ...defaults, ...snapshot.settings, name: target, wasmImage: snapshotImageFile };
+    if (linuxHost) base.headless = true;
     if (newName) Object.assign(base, { mcpPort: undefined, forwards: [] });
     const config = await choosePorts(parseOptions(instanceOptions, base));
     await prepareDiskTools();
@@ -413,14 +426,14 @@ async function restoreSnapshot(name, label, args) {
     const staged = await stat(temporary, { bigint: true });
     try {
       const disk = join(temporary, dataDiskFile);
-      await execute(binary, ['--clone-image', snapshot.disk, disk]);
+      await disks.clone(snapshot.disk, disk);
       await dataDiskInfo(disk, { expected: snapshot.dataDisk });
       await stampDataDisk(temporary);
       const storeImage = snapshot.bundled ? null : await pinStoreImage(snapshot.image);
       if (storeImage) config.wasmImage = storeImage;
       else await copyWasmImage(snapshot.image, temporary);
       await writeFile(join(temporary, 'config.json'), JSON.stringify(config, null, 2) + '\n');
-      if (replacing) await execute(binary, ['--swap-guest', directory, temporary]);
+      if (replacing) await disks.swapGuest(directory, temporary);
       else await rename(temporary, directory);
     } finally {
       // After a successful swap the staging path contains the previous guest.
@@ -451,10 +464,16 @@ async function startProcess(config) {
   const directory = join(stateRoot, instancePath(config.name));
   if (config.baseImage !== undefined) throw new Error(`"${config.name}" uses a legacy instance format. Virland requires a Wasm guest image`);
   const image = instanceImage(config);
+  if (!image) throw new Error('Select a Wasm image with virland update NAME --wasm-image PATH');
   await checkGuestImage(image);
   if (existsSync(join(directory, dataDiskFile))) await checkInstanceDisk(directory);
   const argv = [process.execPath, guestScript, image, directory, ...cliOptions(config)];
   const log = join(directory, 'guest.log');
+  if (linuxHost) {
+    // The detached guest inherits the disk lock for the life of its process.
+    return withFlock(join(directory, dataLockFile), 0, 'This guest data disk is already in use.',
+      fd => spawnDetached(process.execPath, argv.slice(1), log, [fd]));
+  }
   try {
     const activation = config.headless ? ['-g'] : [];
     await execute('/usr/bin/open', ['-n', ...activation, '--stderr', log, app, '--args', ...argv]);
@@ -463,14 +482,7 @@ async function startProcess(config) {
     if (!config.headless) throw error;
   }
   // A headless instance can also boot without a macOS graphical login.
-  const file = await open(log, 'a');
-  try {
-    const child = spawn(binary, ['--guest', ...argv], { detached: true, stdio: ['ignore', 'ignore', file.fd] });
-    await once(child, 'spawn');
-    child.unref();
-  } finally {
-    await file.close();
-  }
+  await spawnDetached(binary, ['--guest', ...argv], log);
 }
 
 async function start(name) {
@@ -482,7 +494,7 @@ async function start(name) {
     for (const [port] of mappings(config)) {
       if (!await portAvailable(port)) throw new Error(`Host port ${port} is already in use`);
     }
-    if (!installed) {
+    if (prepareMac) {
       const buildProcess = spawn(prepareScript, ['--prepare'], {
         cwd: repo,
         stdio: 'inherit',
@@ -493,14 +505,18 @@ async function start(name) {
     }
     await startProcess(config);
     for (let attempt = 0; attempt < 50; attempt++) {
-      if (await controlRequest(name, 'status')) return config;
+      const socket = await connectInstance(name);
+      if (socket) {
+        socket.destroy();
+        return config;
+      }
       await delay(200);
     }
     throw new Error(`"${name}" did not launch. See ${join(stateRoot, instancePath(name), 'guest.log')}`);
   });
   const deadline = Date.now() + 110_000;
   for (;;) {
-    const current = await controlRequest(name, 'status');
+    const current = await controlRequest(name, 'status', {}, Math.max(1, deadline - Date.now()));
     if (current?.phase === 'running') break;
     if (!current || current.phase === 'stopping' || Date.now() >= deadline) {
       throw new Error(`"${name}" did not finish booting. See ${join(stateRoot, instancePath(name), 'guest.log')}`);
@@ -603,7 +619,10 @@ async function execGuest(name, args) {
 
 async function main([command, ...args]) {
   if (!command || command === 'help' || command === '--help' || args[0] === '--help') return usage();
-  if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('Virland requires an Apple Silicon Mac');
+  const appleSilicon = process.platform === 'darwin' && process.arch === 'arm64';
+  if (!appleSilicon && !(linuxHost && ['x64', 'arm64'].includes(process.arch))) {
+    throw new Error('Virland requires x86-64 or AArch64 Linux, or an Apple Silicon Mac');
+  }
   process.umask(0o077);
   await mkdir(join(stateRoot, registry), { recursive: true });
   process.chdir(stateRoot);
@@ -640,7 +659,17 @@ async function main([command, ...args]) {
       if (creating && existsSync(instancePath(name))) throw new Error(`"${name}" already exists`);
       const base = creating ? { ...defaults, name, mcpPort: undefined } : await loadConfig(name);
       if (!creating && await controlRequest(name, 'status')) throw new Error(`Stop "${name}" before updating it`);
-      const config = await choosePorts(parseOptions(args, base));
+      const { image, instanceOptions } = commandOptions(args);
+      const options = parseOptions(instanceOptions, base);
+      if (image) {
+        await checkGuestImage(image);
+        options.wasmImage = image;
+      } else if (creating && linuxHost) {
+        if (!guestImage) throw new Error('On Linux, pass --wasm-image PATH or set VIRLAND_GUEST_IMAGE');
+        await checkGuestImage(guestImage);
+        options.wasmImage = guestImage;
+      }
+      const config = await choosePorts(options);
       await saveConfig(config, creating);
       console.log(`${name} ${creating ? 'created' : 'updated'}. MCP ${mcpUrl(config)}`);
     });
@@ -684,6 +713,7 @@ async function main([command, ...args]) {
     return;
   }
   if (['attach', 'connect', 'detach'].includes(command)) {
+    if (linuxHost) throw new Error('Native windows require an Apple Silicon Mac');
     await loadConfig(name);
     if (args.length !== 1) throw new Error(`Use ${command} NAME WINDOW_ID`);
     const response = await controlRequest(name, command === 'detach' ? 'detach' : 'connect', { window: args[0] });
@@ -704,16 +734,16 @@ async function main([command, ...args]) {
         await loadConfig(name);
         await stop(name);
         const directory = join(stateRoot, instancePath(name));
-        const hasDiskLock = existsSync(join(directory, 'data.lock'));
+        const hasDiskLock = existsSync(join(directory, dataLockFile));
         if (hasDiskLock || command === 'delete') await prepareDiskTools();
         if (command === 'stop') {
-          if (hasDiskLock) await execute(binary, ['--wait-for-guest-disk', directory]);
+          if (hasDiskLock) await disks.waitForGuest(directory);
           console.log(`${name} stopped`);
           return;
         }
         await mkdir('deleted', { recursive: true });
         const archive = join(stateRoot, 'deleted', `${name}-${randomUUID()}`);
-        await execute(binary, ['--archive-guest', directory, archive]);
+        await disks.archiveGuest(directory, archive);
         console.log(`${name} deleted. State archived at ${archive}`);
       });
       break;
