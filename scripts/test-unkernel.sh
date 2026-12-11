@@ -3,7 +3,7 @@ set -euo pipefail
 
 cli=${1:-virland}
 export VIRLAND_STATE_DIR
-VIRLAND_STATE_DIR=$(mktemp -d /private/tmp/virland-wasm-test.XXXXXX)
+VIRLAND_STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/virland-wasm-test.XXXXXX")
 
 cleanup() {
     status=$?
@@ -22,7 +22,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$cli" create wasm-test --headless --cpus 2 --memory-mib 2048
+options=(--headless --cpus 2 --memory-mib 2048)
+if [[ -n ${2:-} ]]; then options+=(--wasm-image "$2"); fi
+"$cli" create wasm-test "${options[@]}"
 "$cli" start wasm-test
 "$cli" exec wasm-test -- /bin/sh -c 'printf "saved\n" > "$HOME/wasm-marker" && sync' </dev/null
 "$cli" stop wasm-test
@@ -38,7 +40,7 @@ fi
 grep -F 'requires the version 2 Wasm format' "$VIRLAND_STATE_DIR/legacy.log" >/dev/null
 
 image=$("$cli" snapshots wasm-test --json | jq -er '
-    select(length == 1 and .[0].version == 2) | .[0].config.wasmImage | select(endswith("/computer-use.wasm"))
+    select(length == 1 and .[0].version == 2) | .[0].config.wasmImage | select(endswith(".wasm"))
 ')
 "$cli" restore wasm-test baseline --as wasm-restored
 "$cli" start wasm-restored
@@ -48,13 +50,22 @@ marker=$("$cli" exec wasm-restored -- /bin/sh -c 'cat "$HOME/wasm-marker"' </dev
 [[ $("$cli" exec wasm-restored -- uname -m </dev/null) == aarch64 ]]
 
 mcp=$("$cli" inspect wasm-restored | jq -er .mcp)
-for attempt in {1..30}; do
-    if curl -fsS --max-time 5 "$mcp" \
+boot=$("$cli" exec wasm-restored -- cat /proc/sys/kernel/random/boot_id </dev/null)
+[[ -n "$boot" ]]
+initialize() {
+    curl -fsS --max-time 60 "$mcp" \
         -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
         --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"virland-smoke","version":"1"}}}' \
         > "$VIRLAND_STATE_DIR/mcp-response" 2> "$VIRLAND_STATE_DIR/mcp-error" &&
-        grep -F 'protocolVersion' "$VIRLAND_STATE_DIR/mcp-response" >/dev/null; then
-        printf 'Verified Wasm boot, snapshot restore, persistent guest files, and MCP forwarding\n'
+        grep -F 'protocolVersion' "$VIRLAND_STATE_DIR/mcp-response" >/dev/null
+}
+for attempt in {1..4}; do
+    if initialize; then
+        "$cli" hibernate wasm-restored
+        [[ $("$cli" inspect wasm-restored | jq -r .state) == sleeping ]]
+        initialize
+        [[ $("$cli" exec wasm-restored -- cat /proc/sys/kernel/random/boot_id </dev/null) == "$boot" ]]
+        printf 'Verified Wasm boot, disk restore, persistent files, hibernation and MCP wake\n'
         exit 0
     fi
     sleep 1

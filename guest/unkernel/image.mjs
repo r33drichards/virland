@@ -1,6 +1,6 @@
 import { open, readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { Readable } from 'node:stream';
@@ -99,7 +99,7 @@ async function finishGuestImage(kernel, output) {
   }
 }
 
-export async function openGuestImage(path) {
+export async function openGuestImage(path, previous) {
   const file = await open(path, 'r');
   try {
     const { kernelSize, offset, bytes } = await locateRoot(file);
@@ -114,6 +114,18 @@ export async function openGuestImage(path) {
         yield await read(file, length, offset + pos);
         pos += length;
       }
+    }
+    // The loopback route and port change across workers. Unkernel accepts
+    // the filesystem content hash as its stable read-only disk identity.
+    // Avoid scanning a multi-GiB image on every wake. Rehash changed files
+    // and copies, including identical content stored at another inode.
+    const { dev, ino, size, ctimeNs, mtimeNs } = await file.stat({ bigint: true });
+    const stamp = [dev, ino, size, ctimeNs, mtimeNs].join(':');
+    let sha256 = previous?.stamp === stamp ? previous.sha256 : undefined;
+    if (!sha256) {
+      const hash = createHash('sha256');
+      for await (const block of blocks(0, bytes - 1)) hash.update(block);
+      sha256 = hash.digest('hex');
     }
     const server = createServer((request, response) => {
       if (request.url !== route || request.method !== 'GET') {
@@ -138,7 +150,8 @@ export async function openGuestImage(path) {
     await once(server, 'listening');
     return {
       kernel,
-      distro: { kind: 'http', url: `http://127.0.0.1:${server.address().port}${route}`, readOnly: true },
+      root: { stamp, sha256 },
+      distro: { kind: 'http', url: `http://127.0.0.1:${server.address().port}${route}`, readOnly: true, sha256 },
       async close() {
         const closed = new Promise(resolve => server.close(resolve));
         server.closeAllConnections();

@@ -1,5 +1,5 @@
 {
-  description = "Virland native macOS windows and CLI for Unkernel guests";
+  description = "Virland CLI for Unkernel guests with native windows on macOS and headless mode on Linux";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/7a0f122f5090cf4c2ade2a13a0e229d4e19ba71f";
@@ -18,30 +18,43 @@
     inputs@{ nixpkgs, ... }:
     let
       guest = import ./guest/unkernel/computer-use/outputs.nix inputs;
-      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
-      inherit (guest.packages.aarch64-linux) desktopOperations;
-      unkernelHost = pkgs.callPackage ./host/unkernel-app.nix { };
-      virland = pkgs.callPackage ./host/virland-package.nix {
-        inherit desktopOperations unkernelHost;
-        guestImage = guest.packages.aarch64-darwin.unkernelImage;
-      };
-      cliApp = {
-        type = "app";
-        program = "${virland}/bin/virland";
-        meta.description = virland.meta.description;
-      };
+      packages = builtins.mapAttrs (
+        system: systemPackages:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          mac = pkgs.stdenv.hostPlatform.isDarwin;
+          desktopOperations =
+            if mac then guest.packages.aarch64-linux.desktopOperations else systemPackages.desktopOperations;
+          unkernelHost = pkgs.callPackage ./host/unkernel-app.nix { };
+          virland = pkgs.callPackage ./host/virland-package.nix (
+            { inherit desktopOperations; }
+            // nixpkgs.lib.optionalAttrs mac {
+              inherit unkernelHost;
+              guestImage = systemPackages.unkernelImage;
+            }
+          );
+        in
+        systemPackages
+        // { inherit virland desktopOperations; default = virland; }
+        // nixpkgs.lib.optionalAttrs mac { inherit unkernelHost; }
+      ) guest.packages;
     in
     {
       inherit (guest) nixosModules;
-      packages = guest.packages // {
-        aarch64-darwin = guest.packages.aarch64-darwin // {
-          inherit desktopOperations unkernelHost virland;
-          default = virland;
-        };
-      };
-      apps.aarch64-darwin = {
-        default = cliApp;
-        virland = cliApp;
-      };
+      inherit packages;
+      apps = builtins.mapAttrs (
+        _: { virland, ... }:
+        let
+          cliApp = {
+            type = "app";
+            program = "${virland}/bin/virland";
+            meta.description = virland.meta.description;
+          };
+        in
+        {
+          default = cliApp;
+          virland = cliApp;
+        }
+      ) packages;
     };
 }
