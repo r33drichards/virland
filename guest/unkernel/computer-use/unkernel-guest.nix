@@ -15,7 +15,25 @@ let
     else
       export COMPUTER_USE_ROOTLESS=1
     fi
-    exec /usr/lib/kw/bin/wland ${runtime}/bin/browser-entrypoint
+    if ! ${pkgs.gnugrep}/bin/grep -qw 'virland.managed=1' /proc/cmdline; then
+      exec /usr/lib/kw/bin/wland ${runtime}/bin/browser-entrypoint
+    fi
+
+    # The host end of the vsock disappears at hibernation. Keep the
+    # compositor and all client sockets in the VM so only the viewer resets.
+    export WAYLAND_DISPLAY=wayland-0
+    /usr/lib/kw/wlandr --profile session --link vsock:2:1023 --display "$WAYLAND_DISPLAY" &
+    relay=$!
+    for attempt in {1..100}; do
+      if [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then
+        if [[ -r /etc/profile.d/kw-wayland.sh ]]; then source /etc/profile.d/kw-wayland.sh; fi
+        exec ${runtime}/bin/browser-entrypoint
+      fi
+      kill -0 "$relay" || exit 1
+      sleep 0.1
+    done
+    echo "Timed out waiting for the Wayland session" >&2
+    exit 1
   '';
   runInSession = pkgs.writeShellScript "virland-run-in-session" ''
     set -e

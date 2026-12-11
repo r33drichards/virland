@@ -1,13 +1,17 @@
 export const dataDiskFile = 'nixos-computer-use-data.img';
 export const bootImageFile = 'boot-image';
 
+export const sleepDirectory = 'hibernate';
+export const linuxHost = process.platform === 'linux';
 export const defaults = {
   mcpPort: 18081,
   forwards: [],
   cpus: 4,
   memoryMiB: 3072,
   desktop: false,
-  headless: false,
+  headless: linuxHost,
+  minimal: false,
+  idleTimeoutMs: 0,
 };
 
 function positiveInteger(value, label) {
@@ -16,6 +20,15 @@ function positiveInteger(value, label) {
     throw new Error(`${label} must be a positive integer`);
   }
   return number;
+}
+
+function idleTimeout(value) {
+  if (value === '0') return 0;
+  const match = /^(\d+)(s|m|h)$/.exec(value);
+  if (!match) throw new Error('Use --idle-timeout 30s, 10m, 1h or 0 to disable');
+  const ms = positiveInteger(match[1], 'Idle timeout') * { s: 1000, m: 60000, h: 3600000 }[match[2]];
+  if (ms > 2147483647) throw new Error('Idle timeout exceeds the timer limit');
+  return ms;
 }
 
 function tcpPort(value) {
@@ -34,6 +47,13 @@ export function parseOptions(args, base = defaults) {
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     switch (flag) {
+      case '--minimal':
+        options.minimal = true;
+        options.headless = true;
+        break;
+      case '--idle-timeout':
+        options.idleTimeoutMs = idleTimeout(args[++i]);
+        break;
       case '--mcp-port':
         options.mcpPort = tcpPort(args[++i]);
         break;
@@ -67,6 +87,8 @@ export function parseOptions(args, base = defaults) {
         throw new Error(`Unknown option: ${flag}`);
     }
   }
+  if (options.minimal && (options.desktop || !options.headless)) throw new Error('The minimal guest is headless only');
+  if (linuxHost && !options.headless) throw new Error('Linux hosts require --headless');
   const hostPorts = mappings(options).map(([host]) => host);
   if (new Set(hostPorts).size !== hostPorts.length) throw new Error('Each forwarded host port must be unique');
   return options;

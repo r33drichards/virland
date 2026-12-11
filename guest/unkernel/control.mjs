@@ -3,11 +3,15 @@ import { rm } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 
+export const runtimeSocket = 'vm.sock';
+export const portSocket = port => 'port-' + port + '.sock';
 export const controlSocket = 'control.sock';
 export const guestPath = '/run/wrappers/bin:/run/current-system/sw/bin:/run/kw/bin:/usr/bin:/bin';
 
 export function messages(socket) {
-  return createInterface({ input: socket, crlfDelay: Infinity });
+  const lines = createInterface({ input: socket, crlfDelay: Infinity });
+  socket.once('close', () => lines.close());
+  return lines;
 }
 
 export async function sendMessage(socket, message, signal) {
@@ -21,14 +25,14 @@ function commandStatus(end) {
   throw new Error('The guest command disconnected before it exited');
 }
 
-async function serveExec(vm, request, socket, lines, signal) {
+async function serveExec(vm, request, socket, lines, signal, defaultUser) {
   const { argv, tty, cols, rows, user, cwd } = request;
   if (!Array.isArray(argv) || !argv.length || !argv[0] || argv.some(arg => typeof arg !== 'string')) {
     throw new Error('An executable and its arguments are required');
   }
   if (!vm) throw new Error('The guest is still starting');
   const config = {
-    user: user ?? 'computer-use',
+    user: user ?? defaultUser,
     cwd,
     env: { PATH: guestPath },
     timeout: 90_000,
@@ -80,10 +84,9 @@ async function serveExec(vm, request, socket, lines, signal) {
   }
 }
 
-// The Swift launcher holds the data disk flock before entering this process.
 // Only the disk owner may remove a socket left by an earlier process.
-export async function listenControl({ status, getVm, windows, setAttached, openDetached, stop }) {
-  await rm(controlSocket, { force: true });
+export async function listenControl(path, handle) {
+  await rm(path, { force: true });
   const clients = new Set();
   const server = createServer(socket => {
     clients.add(socket);
@@ -101,35 +104,7 @@ export async function listenControl({ status, getVm, windows, setAttached, openD
         const { value: first } = await lines.next();
         if (first === undefined) return;
         const request = JSON.parse(first);
-        switch (request.type) {
-          case 'status':
-            await send({ type: 'status', ...status() });
-            break;
-          case 'windows':
-            await send({ type: 'windows', windows: windows() });
-            break;
-          case 'connect':
-            setAttached(request.window, true);
-            await send({ type: 'connected' });
-            break;
-          case 'detach':
-            setAttached(request.window, false);
-            await send({ type: 'detached' });
-            break;
-          case 'open-detached':
-            await openDetached(request.argv);
-            await send({ type: 'opened' });
-            break;
-          case 'stop':
-            await send({ type: 'stopping' });
-            stop();
-            break;
-          case 'exec':
-            await serveExec(getVm(), request, socket, lines, controller.signal);
-            break;
-          default:
-            throw new Error('Unknown Virland control request');
-        }
+        await handle(request, { socket, lines, send, signal: controller.signal });
       } catch (error) {
         if (!controller.signal.aborted) await send({ type: 'error', message: error.message }).catch(() => {});
       } finally {
@@ -138,7 +113,7 @@ export async function listenControl({ status, getVm, windows, setAttached, openD
       }
     })();
   });
-  server.listen(controlSocket);
+  server.listen(path);
   await once(server, 'listening');
   return async () => {
     for (const client of clients) client.destroy();
@@ -155,5 +130,48 @@ export async function connectControl(path) {
   } catch (error) {
     socket.destroy();
     throw error;
+  }
+}
+
+export function listenRuntime({ vm, windows, setAttached, openDetached, defaultUser }) {
+  return listenControl(runtimeSocket, async (request, { socket, lines, send, signal }) => {
+    switch (request.type) {
+      case 'windows':
+        return send({ type: 'windows', windows: windows() });
+      case 'connect':
+      case 'detach':
+        setAttached(request.window, request.type === 'connect');
+        return send({ type: request.type === 'connect' ? 'connected' : 'detached' });
+      case 'open-detached':
+        await openDetached(request.argv);
+        return send({ type: 'opened' });
+      case 'exec':
+        return serveExec(vm, request, socket, lines, signal, defaultUser);
+      default:
+        throw new Error('Unknown Virland control request');
+    }
+  });
+}
+
+// Relay only while the VM exists. The supervisor keeps the public control
+// socket and holds an activity lease until the command has completed.
+export async function relayControl(request, { lines, socket, signal }) {
+  const remote = await connectControl(runtimeSocket);
+  const close = () => remote.destroy();
+  signal.addEventListener('abort', close, { once: true });
+  try {
+    await sendMessage(remote, request, signal);
+    if (request.type === 'exec') {
+      void (async () => {
+        for await (const line of lines) {
+          if (!remote.write(line + '\n')) await once(remote, 'drain', { signal });
+        }
+      })().catch(close);
+    }
+    remote.pipe(socket, { end: false });
+    await once(remote, 'close');
+  } finally {
+    signal.removeEventListener('abort', close);
+    close();
   }
 }

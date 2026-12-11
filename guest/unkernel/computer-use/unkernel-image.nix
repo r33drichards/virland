@@ -6,10 +6,10 @@ let
   npmLock = builtins.fromJSON (builtins.readFile ../package-lock.json);
   sdk = npmLock.packages."node_modules/unkernel";
   kernelPackage = fetchurl { url = sdk.resolved; hash = sdk.integrity; };
-  relay = fetchurl {
-    url = "https://github.com/pithings/wland/releases/download/v0.1.0-261125-0023837/wlandr-link-linux-arm64.tar.gz";
-    hash = "sha256-E1tMxpmWqe5EPO2otxIsLZ7ekQHvOMjbYalHdWNrqt0=";
-  };
+  # The link-only release omits the session compositor. Use the relay
+  # shipped with the host's pinned wland so both ends speak the same protocol.
+  wland = npmLock.packages."node_modules/wland";
+  relayPackage = fetchurl { url = wland.resolved; hash = wland.integrity; };
 in runCommand "computer-use-nixos-wasm" {
   __structuredAttrs = true;
   # All store references in the image resolve inside the guest filesystem.
@@ -34,7 +34,8 @@ in runCommand "computer-use-nixos-wasm" {
   exec ${toplevel}/init
   INIT
   chmod 755 root/usr/local/sbin/kw-init
-  tar -xzf ${relay} -C root/usr/lib/kw wlandr
+  tar -xOf ${relayPackage} package/dist/wlandr-linux-arm64.br |
+    node -e 'process.stdin.pipe(require("node:zlib").createBrotliDecompress()).pipe(process.stdout)' > root/usr/lib/kw/wlandr
   chmod 755 root/usr/lib/kw/wlandr
 
   tar -xOf ${kernelPackage} package/dist/unkernel.wasm > kernel.wasm

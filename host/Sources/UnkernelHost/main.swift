@@ -102,7 +102,11 @@ private func runGuest(_ arguments: [String]) -> Never {
     }
 
     guard arguments.count >= 4 else { fail("Missing Node, guest script, image, or state path.") }
-    do { _ = try lockGuestDisk(arguments[3]) }
+    do {
+        let lock = try lockGuestDisk(arguments[3])
+        // The managed supervisor also passes the lock to the VM process.
+        setenv("VIRLAND_LOCK_FD", String(lock), 1)
+    }
     catch { fail(error.localizedDescription) }
 
     // Keep the file descriptor open across exec. The lock lasts as long as
@@ -258,7 +262,7 @@ private final class UnkernelApp: NSObject, NSApplicationDelegate, NSWindowDelega
             }
             return nil
         }
-        if !startsDetached {
+        if !startsDetached && !CommandLine.arguments.contains("--on-demand") {
             startup.center()
             startup.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

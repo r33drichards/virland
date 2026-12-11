@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -11,8 +11,8 @@ import {
 } from 'unkernel/node';
 import { ROLE_POPUP, ROLE_SUBSURFACE } from 'wland/engine';
 import { createHeadless } from 'wland/headless';
-import { guestPath, listenControl } from './control.mjs';
-import { startDesktopBridge } from './desktop.mjs';
+import { guestPath, listenRuntime, portSocket } from './control.mjs';
+import { consumeHibernation, hibernate, readHibernation } from './hibernate.mjs';
 import { openGuestImage } from './image.mjs';
 import { bootImageFile, dataDiskFile, mappings, parseOptions } from './options.mjs';
 
@@ -60,11 +60,26 @@ async function dataDisk(template) {
 }
 
 async function forwardPorts(vm, mappings) {
+  const readyBy = Date.now() + 30_000;
   for (const [host, guest] of mappings) {
+    const path = portSocket(host);
+    if (managed) await rm(path, { force: true });
     const server = createServer({ allowHalfOpen: true, pauseOnConnect: true }, async client => {
       client.on('error', () => {});
       try {
-        const connection = await vm.connect(guest, { signal });
+        let connection;
+        // The guest command service can be ready before MCP. Retry only
+        // connection refusal, before forwarding any request bytes.
+        const deadline = guest === 8080 ? Date.now() + 30_000 : readyBy;
+        for (;;) {
+          try {
+            connection = await vm.connect(guest, { signal });
+            break;
+          } catch (error) {
+            if (error.code !== 'ECONNREFUSED' || Date.now() >= deadline || client.destroyed) throw error;
+            await delay(200, undefined, { signal });
+          }
+        }
         if (client.destroyed) {
           await connection.close();
           return;
@@ -78,7 +93,7 @@ async function forwardPorts(vm, mappings) {
         client.destroy();
       }
     });
-    server.listen({ host: '127.0.0.1', port: host, signal });
+    server.listen(managed ? { path, signal } : { host: '127.0.0.1', port: host, signal });
     await once(server, 'listening');
     server.on('error', error => process.stderr.write(`Port ${host}: ${error.message}\n`));
     process.stderr.write(`Forwarding 127.0.0.1:${host} to guest 127.0.0.1:${guest}\n`);
@@ -235,7 +250,8 @@ function forgetWindow(id) {
 }
 
 async function startDisplay(prefix, port, attachedByDefault, desktopMode = false) {
-  const display = { prefix, attachedByDefault, desktopMode };
+  const synced = Promise.withResolvers();
+  const display = { prefix, attachedByDefault, desktopMode, connected: false, synced: synced.promise };
   const link = vm.vsock.listen(port);
   try {
     display.desktop = await createHeadless({
@@ -252,6 +268,9 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
         close: file => void file.close(),
       },
       onEvent(event) {
+        if (event.type === 'open') display.connected = true;
+        if (event.type === 'close') display.connected = false;
+        if (event.type === 'synced') synced.resolve();
         if (!showFrames) return;
         if (event.type === 'commit' || event.type === 'position') {
           const key = `c${event.conn}s${event.root || event.surface}`;
@@ -283,6 +302,36 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
   }
 }
 
+function displayState(automatic) {
+  if (automatic && windowList().some(window => window.attached)) {
+    throw new Error('A native window is attached');
+  }
+  const sessions = {};
+  for (const { prefix, desktop, connected } of displays.values()) {
+    const session = desktop.engine.session();
+    // Older images put the compositor in this process. Exiting it would
+    // disconnect all the guest's Wayland clients on restore.
+    if (connected && !session) throw new Error('Hibernating this Wayland display requires an updated guest image');
+    if (session) sessions[prefix] = { id: session.id, focused: desktop.focused()?.key };
+  }
+  return { sessions, detached: displays.has('h'), windows: [...overrides] };
+}
+
+async function restoreSessions(sessions) {
+  // A new viewer initially has no windows. Wait for each relay's replay
+  // before serving input or pruning the saved attachment overrides.
+  const replay = Promise.all([...displays.values()].map(async ({ prefix, desktop, synced }) => {
+    const saved = sessions[prefix];
+    if (!saved) return;
+    await synced;
+    if (desktop.engine.session()?.id === saved.id && saved.focused) desktop.focus(saved.focused);
+  }));
+  // A failed desktop service must not lock us out of a resumed guest.
+  if (!await Promise.race([replay, delay(10_000, undefined, { ref: false })])) {
+    console.error('Timed out waiting for the Wayland session to reconnect');
+  }
+}
+
 const guestOpen = '/run/current-system/sw/bin/virland-open';
 const guestExec = (file, args, user = 'root') => vm.exec(file, args, {
   user, env: { PATH: guestPath }, signal, timeout: 12_000, maxBuffer: 16_384,
@@ -299,8 +348,12 @@ async function prepareDetachedDisplay() {
   const ready = 'test -S "$1" && grep -Fq " $1" /proc/net/unix';
   const status = await guestExec('/bin/sh', ['-c', ready, 'virland', socket], 'computer-use');
   if (status.exitCode === 0) return;
-  await launchInGuest(['/usr/lib/kw/wlandr', '--link', `vsock:2:${detachedPort}`,
-    '--buffers', 'kwshm', '--display', detachedDisplay, '--link-on-demand']);
+  const relay = '/usr/lib/kw/wlandr';
+  const version = await guestExec(relay, ['--version'], 'computer-use');
+  const profile = version.stdout.includes('profile:session')
+    ? ['--profile', 'session']
+    : ['--buffers', 'kwshm', '--link-on-demand'];
+  await launchInGuest([relay, '--link', `vsock:2:${detachedPort}`, '--display', detachedDisplay, ...profile]);
   const wait = `for attempt in {1..40}; do (${ready}) && exit 0; sleep 0.1; done; exit 1`;
   const started = await guestExec('/bin/sh', ['-c', wait, 'virland', socket], 'computer-use');
   if (started.exitCode !== 0) throw new Error('The detached Wayland display did not start');
@@ -327,10 +380,20 @@ let frameTimer;
 let closeControl;
 let closeDesktopBridge;
 let media;
+let saving;
+let saved = false;
+let minimal = false;
+if (managed) {
+  process.once('disconnect', stop);
+  process.on('message', message => {
+    if (message.type === 'stop') stop();
+  });
+}
 try {
   const options = parseOptions(managed ? arguments_.slice(1) : arguments_);
   const { desktop: desktopMode, headless, memoryMiB, cpus } = options;
-  showFrames = !headless || process.env.VIRLAND_WINDOW_HOST === '1';
+  minimal = options.minimal;
+  showFrames = process.platform === 'darwin' && (!headless || process.env.VIRLAND_WINDOW_HOST === '1');
   if (!image || !existsSync(image) || !stateDirectory) {
     throw new Error('Start the guest with scripts/start-unkernel.sh');
   }
@@ -341,29 +404,22 @@ try {
     input = createInterface({ input: process.stdin });
     input.once('close', stop);
   }
-  let phase = 'starting';
-  if (managed) {
-    // A relative socket path fits the macOS Unix socket limit even when
-    // the checkout or the state directory has a long absolute path.
-    process.chdir(stateDirectory);
-    closeControl = await listenControl({
-      status: () => ({ phase: signal.aborted ? 'stopping' : phase, options }),
-      getVm: () => vm,
-      windows: windowList,
-      setAttached,
-      openDetached,
-      stop,
-    });
-  }
-  send({ type: 'status', message: 'Starting NixOS…' });
-  media = await openGuestImage(wasmImage);
+  const checkpoint = managed ? await readHibernation(options) : undefined;
+  send({ type: 'status', message: checkpoint ? 'Resuming…' : 'Starting NixOS…' });
+  media = minimal ? { kernel: await readFile(wasmImage) } : await openGuestImage(wasmImage, checkpoint?.state.root);
+  const desktopBridge = !minimal && !desktopMode ? await import('./desktop.mjs') : undefined;
   const kernel = await loadKernelModule(media.kernel, { smp: cpus > 1, signal });
   const boot = bundledBoot(kernel);
   if (!boot.initrd || !boot.datadisk || !boot.cmdline) throw new Error('Wasm image is missing the Unkernel boot bundle');
+  if (checkpoint && !existsSync(join(stateDirectory, dataDiskFile))) throw new Error('Hibernated guest disk is missing');
   const disk = await dataDisk(boot.datadisk);
   signal.throwIfAborted();
+  const cmdline = [boot.cmdline];
+  if (managed && !minimal) cmdline.push('virland.managed=1');
+  if (desktopMode) cmdline.push('virland.desktop=1');
   vm = await createKernel({
-    ...(desktopMode ? { cmdline: `${boot.cmdline} virland.desktop=1` } : {}),
+    ...(checkpoint ? { restore: checkpoint.restore, transferRestore: true } : {}),
+    cmdline: cmdline.join(' '),
     kernel,
     distro: media.distro,
     signal,
@@ -374,11 +430,18 @@ try {
     disks: [{ kind: 'file', path: disk }],
     net: { kind: 'net', backend: { kind: 'direct' } },
   });
+  if (checkpoint) {
+    checkpoint.restore = undefined;
+    await consumeHibernation();
+    for (const [id, visible] of checkpoint.state.windows) overrides.set(id, visible);
+  }
   vm.onOutput(bytes => process.stderr.write(bytes));
 
-  await startDisplay('', 1023, !headless, desktopMode);
-  if (!desktopMode) {
-    closeDesktopBridge = startDesktopBridge(vm.vsock, {
+  if (!minimal) await startDisplay('', 1023, !headless, desktopMode);
+  if (checkpoint?.state.detached) await startDisplay('h', detachedPort, false);
+  if (checkpoint?.state.sessions) await restoreSessions(checkpoint.state.sessions);
+  if (desktopBridge) {
+    closeDesktopBridge = desktopBridge.startDesktopBridge(vm.vsock, {
       findWindow, windowList, compositionBounds, isFrameSize, setPointer,
       getPointer: id => pointer?.id === id ? pointer : undefined,
     }, signal);
@@ -404,7 +467,7 @@ try {
   await forwardPorts(vm, mappings(options));
   const name = managed ? basename(stateDirectory) + ' · ' : '';
   if (showFrames) frameTimer = setInterval(() => {
-    if (signal.aborted || process.stdout.writableNeedDrain) return;
+    if (saving || signal.aborted || process.stdout.writableNeedDrain) return;
     if (windowsChanged) {
       const windows = windowList();
       const ids = new Set(windows.map(window => window.id));
@@ -441,16 +504,35 @@ try {
     }
   }, 33);
   if (managed) {
-    const check = await vm.exec('/run/current-system/sw/bin/true', [], { user: 'root', cwd: '/', timeout: 90_000, signal });
-    if (check.exitCode !== 0) throw new Error('NixOS did not finish booting');
+    const check = await vm.exec(minimal ? '/bin/true' : '/run/current-system/sw/bin/true', [], {
+      user: 'root', cwd: '/', timeout: 90_000, signal,
+    });
+    if (check.exitCode !== 0) throw new Error('Guest did not finish booting');
     const record = join(stateDirectory, bootImageFile);
-    await writeFile(`${record}.new`, wasmImage);
+    await writeFile(`${record}.new`, wasmImage, { flush: true });
     await rename(`${record}.new`, record);
-    phase = 'running';
+    closeControl = await listenRuntime({
+      vm, windows: windowList, setAttached, openDetached, defaultUser: minimal ? 'root' : 'computer-use',
+    });
+    process.on('message', message => {
+      if (message.type !== 'hibernate' || saving) return;
+      saving = hibernate(vm, () => ({
+        cpus, memoryMiB, desktop: desktopMode, minimal, root: media.root, ...displayState(message.automatic),
+      })).then(() => {
+        saved = true;
+        for (const id of frames.keys()) send({ type: 'window-detached', window: id });
+        process.send({ type: 'saved' });
+      }, error => {
+        saving = undefined;
+        process.send({ type: 'save-failed', message: error.message });
+      });
+    });
+    process.send({ type: 'ready' });
   }
 
   const result = await Promise.race([vm.exited, closing]);
-  if (!signal.aborted) {
+  if (saving) await saving;
+  if (!signal.aborted && !saved) {
     if (result.code !== 0) throw new Error(result.reason || `NixOS exited with code ${result.code}`);
     send({ type: 'closed' });
   }
@@ -458,6 +540,7 @@ try {
   if (!signal.aborted) {
     const message = String(error.message ?? error).slice(-1200);
     process.stderr.write(message + '\n');
+    process.send?.({ type: 'error', message });
     send({ type: 'error', message });
     process.exitCode = 1;
   }
@@ -466,9 +549,10 @@ try {
   closeDesktopBridge?.();
   for (const display of displays.values()) display.desktop.dispose();
   try {
-    if (vm) {
-      const systemctl = '/run/current-system/sw/bin/systemctl';
-      void vm.exec(systemctl, ['poweroff'], { user: 'root', timeout: 3000 }).catch(() => {});
+    if (vm && !saved) {
+      const shutdown = minimal ? ['/bin/sh', ['-c', 'sync; poweroff -f']]
+        : ['/run/current-system/sw/bin/systemctl', ['poweroff']];
+      void vm.exec(...shutdown, { user: 'root', timeout: 3000 }).catch(() => {});
       await Promise.race([vm.exited, delay(6000, undefined, { ref: false })]);
       await vm.stop();
     }
@@ -476,6 +560,7 @@ try {
     stop();
     input?.close();
     process.stdin.pause();
-    await Promise.all([closeControl?.(), media?.close()]);
+    if (process.connected) process.disconnect();
+    await Promise.all([closeControl?.(), media?.close?.()]);
   }
 }

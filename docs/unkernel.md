@@ -1,31 +1,106 @@
-# NixOS with Unkernel on macOS
+# NixOS with Unkernel
 
-Virland can open NixOS Wayland apps in separate macOS windows. The guest
-includes a foot terminal, Chromium, `htop`, Codex, and a Computer Use MCP server.
+Virland runs the same AArch64 guest on x86-64 Linux, ARM64 Linux and Apple
+Silicon macOS. Windows are headless on Linux. macOS can also show each
+Wayland app in a native window.
 
 ## Install
 
-Use an Apple Silicon Mac with Nix. Configure an `aarch64-linux` builder to
-build any guest packages missing from the Nix cache. The flake packages the
-CLI, native Mac app, Node dependencies, and Wasm guest image. The build embeds
-the NixOS closure in `computer-use.wasm`.
+Run `nix profile add .#virland` or `nix run .#virland -- list --json`.
+The Linux CLI builds separately from the guest. Use `--wasm-image PATH`
+on create or update, or set `VIRLAND_GUEST_IMAGE` before creating an instance.
+The macOS flake bundles the guest. To build the image on either system, run
+`nix build .#unkernelImage` with an `aarch64-linux` builder and use
+`result/computer-use.wasm`. Keep the image available for the lifetime of
+the guest, including while hibernated.
+
+The source CLI is `scripts/virland`. It uses Node.js 24.20+ with JSPI and npm.
+Linux needs util-linux and GNU coreutils (9.5+ for atomic in-place restore
+with `mv --exchange`). macOS needs the Xcode command-line tools. With a
+prebuilt image and no Nix, the launcher uses curl and patch to prepare the
+pinned desktop operations module. For runtime development, `create NAME --minimal`
+uses Unkernel's bundled BusyBox Linux with a writable `/data` disk. It needs
+neither Nix nor an external image. Its reserved MCP port forwards HTTP to
+guest port 8080, where you can run your own server.
+
+## Hibernate and wake on demand
+
+On Linux, add `--wasm-image /path/to/computer-use.wasm` to the create command
+unless you have set `VIRLAND_GUEST_IMAGE`. Use a current image built with the
+pinned Unkernel version, which includes the systemd task parking fix.
 
 ```sh
-nix profile add .#virland
-virland list
+virland create work --headless --idle-timeout 10m --forward 18100:3000
+virland start work --on-demand
+virland inspect work
 ```
 
-Use `nix run .#virland -- list --json` to run the CLI directly from the flake.
+Use the MCP URL from `inspect` or connect to the extra TCP forward. The
+listener binds only to `127.0.0.1`. The first request waits for startup.
+Concurrent requests share one boot or restore. Allow time for a cold boot
+in the client. Virland retries connections to a starting service before
+sending data and never retries a submitted tool call.
 
-## Launch from a checkout
+| Command | Effect |
+| --- | --- |
+| `virland start work --on-demand` | Start listeners only. An already running guest stays running. |
+| `virland start work` | Boot now or resume a saved machine. |
+| `virland hibernate work` | Save memory and release the VM process. Keep listening. |
+| `virland stop work` | Close listeners. Shut down a running VM or retain a sleeping VM's checkpoint. |
+| `virland exec work -t` | Wake a listening instance and open a shell. |
+| `virland list`, `inspect`, `windows` | Inspect without waking the guest. |
 
-The source launcher uses the Xcode command-line tools and Node.js 24 or newer.
+`waiting` means the first request will boot a fresh guest. `sleeping` means
+the listener is armed with a saved machine. `hibernated` means the saved
+machine has no listener. After a host restart, run `start NAME --on-demand`
+to rearm the listener. The host itself must be awake.
+
+Auto-hibernation is off by default. For an existing stopped instance, run
+`virland update work --idle-timeout 10m`. Use integer seconds, minutes or
+hours (`30s`, `10m`, `1h`), or `0` to disable. The timer starts after the last
+command, HTTP response or forwarded TCP connection ends. Idle HTTP keep-alive
+sockets do not count. An open streaming response (including an SSE subscription),
+an interactive shell, or a long-lived TCP connection keeps the VM awake.
+Attached macOS windows defer automatic sleep. Use `--headless` for unattended
+instances. Background tasks inside the guest can be frozen even when they
+are computing. Disable the timer for jobs that must continue without clients.
+
+The supervisor retains the disk lock and listeners while the VM is asleep.
+Unkernel parks the tasks, makes the disk durable, then commits the encoded
+machine under `instances/NAME/hibernate/`. A failed save lets the guest
+continue. The checkpoint is private but unencrypted and can contain secrets.
+Allow free disk space for guest memory. Keep the original Wasm image, data
+disk and `.img.kwsnap` generation sidecar together and unchanged. A resume
+checks the memory checksum, root filesystem, kernel, devices, CPU count and
+writable disk. A rejected checkpoint is retained for diagnosis in `guest.log`.
+
+Guest processes and memory survive. Unkernel resets TCP and vsock connections,
+so network clients may need to reconnect or reinitialize their sessions.
+Managed guests keep their Wayland compositor in the VM. The host reconnects
+to the same windows on both the primary and detached displays, including
+open terminals and Chromium tabs.
+
+If an older image uses a host-side compositor, Virland defers idle sleep and
+rejects manual hibernation while that display is connected. Save your work
+and stop the instance. Update the bundled Mac package or run
+`scripts/build-unkernel-image.sh` from a checkout. If you selected an image
+explicitly, point the instance at the rebuilt image with
+`virland update work --wasm-image /path/to/computer-use.wasm` before starting again.
+
+A successful resume consumes the checkpoint. For a reusable disk backup,
+resume with `start`, then run `stop` and `snapshot`. The same clean stop is
+needed before updating settings or replacing a guest disk.
+
+## Launch an unmanaged guest
+
+For a foreground Linux guest or the macOS desktop launcher, run the script
+below. Use the managed CLI above for hibernation and on-demand wake.
 
 ```sh
 scripts/start-unkernel.sh
 ```
 
-Run `htop` in the **NixOS Terminal** window. To open Chromium in another
+On macOS, run `htop` in the **NixOS Terminal** window. To open Chromium in another
 window and verify the MCP connection from the Mac, run this smoke check with
 Python 3.10 or newer once the terminal is open.
 
@@ -57,7 +132,7 @@ That example forwards Mac port 18083 to the guest MCP on 8080 and Mac port
 18084 to guest port 3000. The guest service listens on guest loopback.
 Every host listener binds to `127.0.0.1`.
 
-## Manage instances from the Mac
+## Manage instances from the host
 
 Create an instance, boot it, and run a command inside it.
 
@@ -71,7 +146,7 @@ virland exec work -t
 ```
 
 `create` assigns an available MCP port and saves the settings. Each instance
-gets its own writable disk on first boot. A guest shows native windows by
+gets its own writable disk on first boot. On macOS, a guest shows native windows by
 default. Pass `--headless` to `create` to start with its windows detached.
 Use `list --json` or `inspect` to look up endpoints and state paths
 programmatically.
@@ -161,7 +236,7 @@ virland start work
 Snapshots under `snapshots/NAME/LABEL/` preserve the writable disk and instance
 settings. A version 2 `snapshot.json` records the Wasm image in
 `config.wasmImage`. Virland records the image used at boot and pins its Nix
-store path when saving a snapshot. The writable disk uses an APFS clone when
+store path when saving a snapshot. The writable disk uses an APFS clone or Linux reflink when
 available. Restore requires a version 2 manifest and its Wasm image.
 
 Stop the instance before taking a snapshot or restoring in place. Restore
@@ -254,9 +329,8 @@ desktop automation available while XFCE starts detached.
 ## How it works
 
 ```text
-NixOS guest (Unkernel)                          macOS
-foot / Chromium -> Wayland -> wlandr --vsock--> wland in Node
-                       wl_shm -> kwshm -------> shared-buffer views
+Managed NixOS guest (Unkernel)                  macOS
+foot / Chromium -> Wayland -> wlandr --vsock--> wland viewer in Node
                                                 -> per-toplevel RGBA
                                                 -> Virland NSWindow
                  Wayland input <----- wland <----- AppKit events
@@ -275,10 +349,10 @@ and 3 GiB of memory. Its DNS forwarder is `10.0.2.3`.
 **Windows.** A guest systemd service starts the wland relay, the graphical
 session, and the MCP-JS gateway. In rootless mode, foot and Chromium connect
 as Wayland clients. Chromium uses the compositor's frame, so its window
-controls come from AppKit. The relay sends Wayland over vsock and refers to
-guest shared-memory buffers by handle. On the Mac, Node maps those buffers
-through Unkernel's shared-memory API and uses wland to composite each Wayland
-toplevel. The Swift host creates one Virland `CompositorWindow` per toplevel,
+controls come from AppKit. Managed instances run `wlandr --profile session`.
+The relay owns the client connections and sends window state and pixels to
+the Node viewer over vsock. After a restore it replays the scene to the new
+viewer. The Swift host creates one Virland `CompositorWindow` per toplevel,
 using the same native window and key map as the existing host. It receives
 RGBA frames over a pipe and sends window focus, resize, close, pointer, and
 evdev key events back with the toplevel ID. Wland handles placement and input
@@ -288,8 +362,8 @@ Xwayland output, with XFCE and Chromium sharing its X11 display.
 **MCP.** The gateway on guest port 8080 starts the browser and exec workers
 with private stdio pipes. The workers inherit the graphical session's browser
 profile, display, and home directory. Browser commands drive the same
-Chromium through its loopback DevTools connection. The Node launcher connects
-each Mac TCP listener to its guest port over vsock. The rootless desktop worker
+Chromium through its loopback DevTools connection. For managed instances, the supervisor proxies HTTP and TCP
+over private Unix sockets to the guest process, which connects via vsock. The rootless desktop worker
 uses a private vsock connection for frame capture and input on the guest's
 Wayland compositor.
 
@@ -299,9 +373,10 @@ and MCP session state under `/var/lib/computer-use`. The systemd services see
 that directory at `/data`. The host locks the disk while the guest is running.
 Installing an updated flake reuses the disk when you next start the instance.
 
-**Rendering.** Unkernel can expose software Wayland buffers as shared views
-to the Node compositor. The RGBA composition and the pipe to the macOS host
-copy pixels.
+**Rendering.** Session mode copies pixels between the guest and the viewer.
+The unmanaged launcher keeps the host-side compositor and reads guest buffers
+through Unkernel's shared-memory API. Both paths copy pixels for RGBA
+composition and the pipe to the macOS host.
 
 ## Rebuild and reuse the guest
 
@@ -317,9 +392,12 @@ image into `build/unkernel`. It logs guest startup and port forwarding
 to `build/unkernel/guest.log`. Managed instances log to `guest.log` in
 their own directories.
 
-Run the snapshot smoke test on an Apple Silicon Mac with `jq` installed.
-It creates a disposable guest, saves a file, restores a snapshot, and checks
-the saved file and forwarded MCP endpoint after boot.
+Run the full-image smoke test with `jq` and curl installed. It checks
+disk backup and restore, hibernation and MCP wake with the same boot ID,
+and live terminal windows on both Wayland displays.
+On Linux, pass the path to the Wasm image as the second argument or set
+`VIRLAND_GUEST_IMAGE`. For the smaller test without NixOS, run
+`node --test scripts/test-hibernate.mjs` from the checkout.
 
 ```sh
 virland_build=$(nix build .#virland --no-link --print-out-paths)
