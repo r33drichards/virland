@@ -151,9 +151,10 @@ async function control(command, stream) {
     case 'status':
       return send({ type: 'status', phase: stopping ? 'stopping' : phase, options });
     case 'stop':
-      await send({ type: 'stopping' });
-      void stop();
-      return;
+      // With no guest process, shutdown can close the control server
+      // immediately. Flush the acknowledgement before dropping clients.
+      stream.socket.once('finish', stop);
+      return send({ type: 'stopping' });
     case 'hibernate':
       await hibernate(false);
       return send({ type: 'hibernated' });

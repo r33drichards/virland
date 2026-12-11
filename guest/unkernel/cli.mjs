@@ -457,7 +457,15 @@ async function stop(name) {
   // A stop during a commit waits for the checkpoint to finish.
   const deadline = Date.now() + 180_000;
   while (Date.now() < deadline) {
-    if (!await controlRequest(name, 'status')) return;
+    // Check only that the listener is gone. A status exchange can be
+    // reset between connect and read when a sleeping supervisor exits.
+    try {
+      const socket = await connectControl(join(instancePath(name), controlSocket));
+      socket.destroy();
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') return;
+      if (error.code !== 'ECONNRESET') throw error;
+    }
     await delay(250);
   }
   throw new Error(`"${name}" is still shutting down`);
