@@ -14,8 +14,12 @@ async function syncDirectory(path) {
   try { await dir.sync(); } finally { await dir.close(); }
 }
 
-export async function hibernate(vm, state) {
+export async function hibernate(vm, captureState) {
   if (existsSync(sleepDirectory)) throw new Error('A hibernation already exists');
+  // Check eligibility before doing an expensive snapshot. A display may
+  // connect while tasks park, so check again and record the frozen state
+  // inside commit, where a rejection still releases the running guest.
+  captureState();
   await rm(staging, { recursive: true, force: true });
   await mkdir(staging, { mode: 0o700 });
   let published = false;
@@ -39,6 +43,7 @@ export async function hibernate(vm, state) {
   }
 
   async function store(snapshot, signal) {
+    const state = captureState();
     const bytes = encodeSnapshot(snapshot);
     const manifest = { version: 1, ...state, sha256: digest(bytes) };
     const options = { signal, mode: 0o600, flush: true };

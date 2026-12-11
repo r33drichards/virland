@@ -75,11 +75,21 @@ checks the memory checksum, root filesystem, kernel, devices, CPU count and
 writable disk. A rejected checkpoint is retained for diagnosis in `guest.log`.
 
 Guest processes and memory survive. Unkernel resets TCP and vsock connections,
-so clients may need to reconnect or reinitialize their sessions. The host
-rebuilds the Wayland and desktop bridges. A successful resume consumes the
-checkpoint. For a reusable disk backup, resume first with `start`, then
-`stop` and `snapshot`. The same clean stop is needed before updating settings
-or replacing a guest disk.
+so network clients may need to reconnect or reinitialize their sessions.
+Managed guests keep their Wayland compositor in the VM. The host reconnects
+to the same windows on both the primary and detached displays, including
+open terminals and Chromium tabs.
+
+If an older image uses a host-side compositor, Virland defers idle sleep and
+rejects manual hibernation while that display is connected. Save your work
+and stop the instance. Update the bundled Mac package or run
+`scripts/build-unkernel-image.sh` from a checkout. If you selected an image
+explicitly, point the instance at the rebuilt image with
+`virland update work --wasm-image /path/to/computer-use.wasm` before starting again.
+
+A successful resume consumes the checkpoint. For a reusable disk backup,
+resume with `start`, then run `stop` and `snapshot`. The same clean stop is
+needed before updating settings or replacing a guest disk.
 
 ## Launch an unmanaged guest
 
@@ -319,9 +329,8 @@ desktop automation available while XFCE starts detached.
 ## How it works
 
 ```text
-NixOS guest (Unkernel)                          macOS
-foot / Chromium -> Wayland -> wlandr --vsock--> wland in Node
-                       wl_shm -> kwshm -------> shared-buffer views
+Managed NixOS guest (Unkernel)                  macOS
+foot / Chromium -> Wayland -> wlandr --vsock--> wland viewer in Node
                                                 -> per-toplevel RGBA
                                                 -> Virland NSWindow
                  Wayland input <----- wland <----- AppKit events
@@ -340,10 +349,10 @@ and 3 GiB of memory. Its DNS forwarder is `10.0.2.3`.
 **Windows.** A guest systemd service starts the wland relay, the graphical
 session, and the MCP-JS gateway. In rootless mode, foot and Chromium connect
 as Wayland clients. Chromium uses the compositor's frame, so its window
-controls come from AppKit. The relay sends Wayland over vsock and refers to
-guest shared-memory buffers by handle. On the Mac, Node maps those buffers
-through Unkernel's shared-memory API and uses wland to composite each Wayland
-toplevel. The Swift host creates one Virland `CompositorWindow` per toplevel,
+controls come from AppKit. Managed instances run `wlandr --profile session`.
+The relay owns the client connections and sends window state and pixels to
+the Node viewer over vsock. After a restore it replays the scene to the new
+viewer. The Swift host creates one Virland `CompositorWindow` per toplevel,
 using the same native window and key map as the existing host. It receives
 RGBA frames over a pipe and sends window focus, resize, close, pointer, and
 evdev key events back with the toplevel ID. Wland handles placement and input
@@ -364,9 +373,10 @@ and MCP session state under `/var/lib/computer-use`. The systemd services see
 that directory at `/data`. The host locks the disk while the guest is running.
 Installing an updated flake reuses the disk when you next start the instance.
 
-**Rendering.** Unkernel can expose software Wayland buffers as shared views
-to the Node compositor. The RGBA composition and the pipe to the macOS host
-copy pixels.
+**Rendering.** Session mode copies pixels between the guest and the viewer.
+The unmanaged launcher keeps the host-side compositor and reads guest buffers
+through Unkernel's shared-memory API. Both paths copy pixels for RGBA
+composition and the pipe to the macOS host.
 
 ## Rebuild and reuse the guest
 
@@ -383,7 +393,8 @@ to `build/unkernel/guest.log`. Managed instances log to `guest.log` in
 their own directories.
 
 Run the full-image smoke test with `jq` and curl installed. It checks
-disk backup and restore, hibernation and MCP wake with the same boot ID.
+disk backup and restore, hibernation and MCP wake with the same boot ID,
+and live terminal windows on both Wayland displays.
 On Linux, pass the path to the Wasm image as the second argument or set
 `VIRLAND_GUEST_IMAGE`. For the smaller test without NixOS, run
 `node --test scripts/test-hibernate.mjs` from the checkout.

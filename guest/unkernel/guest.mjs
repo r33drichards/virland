@@ -250,7 +250,8 @@ function forgetWindow(id) {
 }
 
 async function startDisplay(prefix, port, attachedByDefault, desktopMode = false) {
-  const display = { prefix, attachedByDefault, desktopMode };
+  const synced = Promise.withResolvers();
+  const display = { prefix, attachedByDefault, desktopMode, connected: false, synced: synced.promise };
   const link = vm.vsock.listen(port);
   try {
     display.desktop = await createHeadless({
@@ -267,6 +268,9 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
         close: file => void file.close(),
       },
       onEvent(event) {
+        if (event.type === 'open') display.connected = true;
+        if (event.type === 'close') display.connected = false;
+        if (event.type === 'synced') synced.resolve();
         if (!showFrames) return;
         if (event.type === 'commit' || event.type === 'position') {
           const key = `c${event.conn}s${event.root || event.surface}`;
@@ -298,6 +302,36 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
   }
 }
 
+function displayState(automatic) {
+  if (automatic && windowList().some(window => window.attached)) {
+    throw new Error('A native window is attached');
+  }
+  const sessions = {};
+  for (const { prefix, desktop, connected } of displays.values()) {
+    const session = desktop.engine.session();
+    // Older images put the compositor in this process. Exiting it would
+    // disconnect all the guest's Wayland clients on restore.
+    if (connected && !session) throw new Error('Hibernating this Wayland display requires an updated guest image');
+    if (session) sessions[prefix] = { id: session.id, focused: desktop.focused()?.key };
+  }
+  return { sessions, detached: displays.has('h'), windows: [...overrides] };
+}
+
+async function restoreSessions(sessions) {
+  // A new viewer initially has no windows. Wait for each relay's replay
+  // before serving input or pruning the saved attachment overrides.
+  const replay = Promise.all([...displays.values()].map(async ({ prefix, desktop, synced }) => {
+    const saved = sessions[prefix];
+    if (!saved) return;
+    await synced;
+    if (desktop.engine.session()?.id === saved.id && saved.focused) desktop.focus(saved.focused);
+  }));
+  // A failed desktop service must not lock us out of a resumed guest.
+  if (!await Promise.race([replay, delay(10_000, undefined, { ref: false })])) {
+    console.error('Timed out waiting for the Wayland session to reconnect');
+  }
+}
+
 const guestOpen = '/run/current-system/sw/bin/virland-open';
 const guestExec = (file, args, user = 'root') => vm.exec(file, args, {
   user, env: { PATH: guestPath }, signal, timeout: 12_000, maxBuffer: 16_384,
@@ -314,8 +348,12 @@ async function prepareDetachedDisplay() {
   const ready = 'test -S "$1" && grep -Fq " $1" /proc/net/unix';
   const status = await guestExec('/bin/sh', ['-c', ready, 'virland', socket], 'computer-use');
   if (status.exitCode === 0) return;
-  await launchInGuest(['/usr/lib/kw/wlandr', '--link', `vsock:2:${detachedPort}`,
-    '--buffers', 'kwshm', '--display', detachedDisplay, '--link-on-demand']);
+  const relay = '/usr/lib/kw/wlandr';
+  const version = await guestExec(relay, ['--version'], 'computer-use');
+  const profile = version.stdout.includes('profile:session')
+    ? ['--profile', 'session']
+    : ['--buffers', 'kwshm', '--link-on-demand'];
+  await launchInGuest([relay, '--link', `vsock:2:${detachedPort}`, '--display', detachedDisplay, ...profile]);
   const wait = `for attempt in {1..40}; do (${ready}) && exit 0; sleep 0.1; done; exit 1`;
   const started = await guestExec('/bin/sh', ['-c', wait, 'virland', socket], 'computer-use');
   if (started.exitCode !== 0) throw new Error('The detached Wayland display did not start');
@@ -376,9 +414,12 @@ try {
   if (checkpoint && !existsSync(join(stateDirectory, dataDiskFile))) throw new Error('Hibernated guest disk is missing');
   const disk = await dataDisk(boot.datadisk);
   signal.throwIfAborted();
+  const cmdline = [boot.cmdline];
+  if (managed && !minimal) cmdline.push('virland.managed=1');
+  if (desktopMode) cmdline.push('virland.desktop=1');
   vm = await createKernel({
     ...(checkpoint ? { restore: checkpoint.restore, transferRestore: true } : {}),
-    ...(desktopMode ? { cmdline: `${boot.cmdline} virland.desktop=1` } : {}),
+    cmdline: cmdline.join(' '),
     kernel,
     distro: media.distro,
     signal,
@@ -398,6 +439,7 @@ try {
 
   if (!minimal) await startDisplay('', 1023, !headless, desktopMode);
   if (checkpoint?.state.detached) await startDisplay('h', detachedPort, false);
+  if (checkpoint?.state.sessions) await restoreSessions(checkpoint.state.sessions);
   if (desktopBridge) {
     closeDesktopBridge = desktopBridge.startDesktopBridge(vm.vsock, {
       findWindow, windowList, compositionBounds, isFrameSize, setPointer,
@@ -474,14 +516,9 @@ try {
     });
     process.on('message', message => {
       if (message.type !== 'hibernate' || saving) return;
-      if (message.automatic && windowList().some(window => window.attached)) {
-        process.send({ type: 'save-failed', message: 'A native window is attached' });
-        return;
-      }
-      saving = hibernate(vm, {
-        cpus, memoryMiB, desktop: desktopMode, minimal,
-        root: media.root, detached: displays.has('h'), windows: [...overrides],
-      }).then(() => {
+      saving = hibernate(vm, () => ({
+        cpus, memoryMiB, desktop: desktopMode, minimal, root: media.root, ...displayState(message.automatic),
+      })).then(() => {
         saved = true;
         for (const id of frames.keys()) send({ type: 'window-detached', window: id });
         process.send({ type: 'saved' });
