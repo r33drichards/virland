@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +12,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 export function guestGatewayConfig({ bindAddress = '127.0.0.1', port = 8080, codePort,
-  browserCommand = 'browser-mcp', execCommand = 'computer-use-exec', rootless = false }) {
+  servers, rootless = false }) {
+  // Share the downstream inventory with MCP-JS instead of maintaining two lists.
+  const targets = servers.map(({ name, transport, command, args }) => {
+    if (transport !== 'stdio') throw new Error('Guest downstream MCP servers must use stdio');
+    return { name, stdio: { cmd: command, args } };
+  });
   return {
     config: {
       session: { key: randomBytes(32).toString('hex') },
@@ -40,16 +45,13 @@ export function guestGatewayConfig({ bindAddress = '127.0.0.1', port = 8080, cod
           instructions: 'Call the browser and exec tools directly with their JSON arguments.' +
             (rootless ? ' desktop_execute controls Wayland windows. Call getWindows for window IDs, then pass windowId; coordinates are relative to that window.' : ''),
         },
-        targets: [
-          { name: 'browser', stdio: { cmd: browserCommand } },
-          { name: 'exec', stdio: { cmd: execCommand } },
-        ],
+        targets,
       }],
     },
   };
 }
 
-async function serve(codeCommand, gatewayCommand) {
+async function serve(codeCommand, gatewayCommand, serversFile) {
   const probe = createServer();
   probe.listen(0, '127.0.0.1');
   await once(probe, 'listening');
@@ -93,6 +95,7 @@ async function serve(codeCommand, gatewayCommand) {
       bindAddress: process.env.MCP_V8_BIND_HOST,
       port: Number(process.env.MCP_V8_HTTP_PORT || 8080), codePort,
       rootless: process.env.COMPUTER_USE_ROOTLESS === '1',
+      servers: JSON.parse(await readFile(serversFile, 'utf8')),
     });
     // Agentgateway expands environment variables before parsing configuration.
     await writeFile(configFile, JSON.stringify(config).replaceAll('$', '\\u0024'), { mode: 0o600 });
@@ -118,7 +121,7 @@ async function serve(codeCommand, gatewayCommand) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  serve(process.argv[2], process.argv[3]).catch(error => {
+  serve(process.argv[2], process.argv[3], process.argv[4]).catch(error => {
     console.error(error.message);
     process.exitCode = 1;
   });

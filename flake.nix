@@ -7,6 +7,10 @@
       url = "github:r33drichards/agentgateway/7efefddd943d01bc74538cc9abf516e813caf4b9";
       flake = false;
     };
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay/d7247da512f137bc56f529511a0fea50ec0b37b3";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     computer-use = {
       url = "github:r33drichards/computer-use/bebeebc518461fac4f0fa89186f2c724c02d64dc";
       flake = false;
@@ -30,7 +34,8 @@
           desktopOperations =
             if mac then guest.packages.aarch64-linux.desktopOperations else systemPackages.desktopOperations;
           unkernelHost = pkgs.callPackage ./host/unkernel-app.nix { };
-          agentgateway = pkgs.callPackage ./host/agentgateway.nix { src = inputs.agentgateway; };
+          agentgateway = (pkgs.extend inputs.rust-overlay.overlays.default).callPackage
+            ./host/agentgateway.nix { src = inputs.agentgateway; };
           virland = pkgs.callPackage ./host/virland-package.nix (
             { inherit desktopOperations agentgateway; }
             // nixpkgs.lib.optionalAttrs mac {

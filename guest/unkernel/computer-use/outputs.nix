@@ -5,6 +5,7 @@
   mcp-exec,
   mcpjs,
   agentgateway,
+  rust-overlay,
   ...
 }:
 let
@@ -42,7 +43,8 @@ let
           command = "computer-use-exec";
         }
       ]);
-      guestAgentgateway = pkgs.callPackage ../../../host/agentgateway.nix { src = agentgateway; };
+      guestAgentgateway = (pkgs.extend rust-overlay.overlays.default).callPackage
+        ../../../host/agentgateway.nix { src = agentgateway; };
       codeGateway = pkgs.writeShellApplication {
         name = "computer-use-mcp-code";
         runtimeInputs = [ pkgs.coreutils ];
@@ -76,7 +78,7 @@ let
         text = ''
           umask 077
           exec node ${./mcp-gateway.mjs} \
-            ${codeGateway}/bin/computer-use-mcp-code ${guestAgentgateway}/bin/agentgateway
+            ${codeGateway}/bin/computer-use-mcp-code ${guestAgentgateway}/bin/agentgateway ${mcpServers}
         '';
       };
       # Mirror the rootfs pieces from the upstream Dockerfile without using it.

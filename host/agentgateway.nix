@@ -1,10 +1,18 @@
 {
   lib,
-  rustPlatform,
+  makeRustPlatform,
+  rust-bin,
   cmake,
   perl,
   src,
 }:
+let
+  # The fork uses library APIs newer than the compiler in our nixpkgs pin.
+  # Match its toolchain without changing the rest of the guest's packages.
+  version = (builtins.fromTOML (builtins.readFile (src + "/rust-toolchain.toml"))).toolchain.channel;
+  toolchain = rust-bin.stable.${version}.minimal;
+  rustPlatform = makeRustPlatform { cargo = toolchain; rustc = toolchain; };
+in
 rustPlatform.buildRustPackage {
   pname = "virland-agentgateway";
   version = "0-unstable-${builtins.substring 0 12 src.rev}";

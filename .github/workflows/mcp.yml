@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: mcp-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   mcp:
     runs-on: ubuntu-24.04

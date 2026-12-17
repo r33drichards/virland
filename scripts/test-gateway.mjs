@@ -232,7 +232,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   const config = guestGatewayConfig({ port, codePort: code.port,
-    browserCommand: workers.browser, execCommand: workers.exec, rootless: true });
+    servers: Object.entries(workers).map(([name, command]) => ({ name, command, transport: 'stdio' })), rootless: true });
   const path = join(directory, 'gateway.json');
   await writeFile(path, JSON.stringify(config));
   await writeFile(join(directory, 'config.json'), JSON.stringify({ mcpPort: port }));
@@ -324,6 +324,42 @@ for (const mode of ['stdio', 'http']) {
     await http?.stop();
   });
 }
+
+test('code tasks remain routable through the guest and host gateways', { timeout: 30_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'vg-'));
+  const { code } = await directGuest(t, root, 'work');
+  code.phase = 'running';
+  code.tasks = true;
+  const transport = new StdioClientTransport({ command: cli, args: ['mcp'],
+    env: { ...process.env, VIRLAND_STATE_DIR: root } });
+  t.after(async () => { await transport.close(); await rm(root, { recursive: true, force: true }); });
+  const replies = new Map();
+  let seq = 0;
+  transport.onmessage = message => replies.get(message.id)?.(message);
+  await transport.start();
+  async function rpc(method, params = {}) {
+    const id = ++seq;
+    const reply = new Promise(resolve => replies.set(id, resolve));
+    await transport.send({ jsonrpc: '2.0', id, method, params });
+    const { result, error } = await reply;
+    replies.delete(id);
+    assert.ifError(error);
+    return result;
+  }
+  const init = await rpc('initialize', {
+    clientInfo: { name: 'nested-task-test', version: '1' }, protocolVersion: '2025-11-25',
+    capabilities: { extensions: { [extension]: {} } },
+  });
+  assert.ok(init.capabilities.extensions[extension]);
+  await transport.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const listed = (await rpc('tools/list')).tools.map(tool => tool.name);
+  assert.ok(listed.includes('work_run_js'));
+  assert.ok(!listed.some(name => name.includes('_echo')));
+  const task = await rpc('tools/call', { name: 'work_run_js', arguments: {} });
+  assert.ok(task.taskId);
+  assert.equal((await rpc('tasks/get', { taskId: task.taskId })).result.content[0].text, 'work');
+  assert.equal((await rpc('tasks/cancel', { taskId: task.taskId })).status, 'cancelled');
+});
 
 test('a client without task support sees guests already running at startup', { timeout: 30_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'vg-'));

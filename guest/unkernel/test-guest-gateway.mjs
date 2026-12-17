@@ -16,6 +16,8 @@ test('guest launcher isolates the internal code listener and cleans up children 
   const code = join(root, 'code');
   const gateway = join(root, 'gateway');
   const report = join(root, 'report.json');
+  const servers = join(root, 'servers.json');
+  await writeFile(servers, JSON.stringify([{ name: 'browser', transport: 'stdio', command: 'browser-mcp', args: ['--example'] }]));
   await writeFile(code, `#!${process.execPath}
 import { createServer } from 'node:http';
 import { writeFileSync } from 'node:fs';
@@ -31,7 +33,7 @@ writeFileSync(${JSON.stringify(report)}, JSON.stringify({
 }));
 setInterval(() => {}, 1000);
 `, { mode: 0o700 });
-  const child = spawn(process.execPath, [script, code, gateway], {
+  const child = spawn(process.execPath, [script, code, gateway, servers], {
     env: { ...process.env, TMPDIR: root, MCP_V8_BIND_HOST: '0.0.0.0', MCP_V8_HTTP_PORT: '8788', COMPUTER_USE_ROOTLESS: '1' },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -53,6 +55,7 @@ setInterval(() => {}, 1000);
   assert.equal(result.stats, 'off');
   assert.equal(result.readiness, 'off');
   assert.match(result.config.mcp.endpoints[0].server.instructions, /Wayland/);
+  assert.deepEqual(result.config.mcp.endpoints[0].targets, [{ name: 'browser', stdio: { cmd: 'browser-mcp', args: ['--example'] } }]);
   const codePid = Number(await readFile(join(root, 'code-pid'), 'utf8'));
   child.kill();
   assert.equal((await exited)[0], 0, log);
