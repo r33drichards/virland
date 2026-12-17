@@ -191,10 +191,10 @@ stubs. The guest name and downstream server name distinguish tools across guests
 This requires a guest image built from this revision or newer. Rebuild/update
 older guests before using direct mode; they do not expose the new endpoint and
 are skipped in direct-mode discovery. There is no fallback to `run_js`. Custom
-guest images must provide their own `/mcp/direct` endpoint to participate.
-The existing guest URL ending in `/mcp` continues to provide code mode; append
-`/direct` to access downstream tools directly. Both endpoints share the same
-forwarded port and can be used by separate clients at the same time. Direct mode
+guest images must provide their own `/direct/mcp` endpoint to participate.
+The existing guest URL ending in `/mcp` continues to provide code mode; replace
+that path with `/direct/mcp` to access downstream tools directly. Both endpoints
+share the same forwarded port and can be used by separate clients at the same time. Direct mode
 does not run MCP-JS policies: it grants the native browser/exec tools to the same
 trusted clients, so it is not a more restricted execution sandbox.
 

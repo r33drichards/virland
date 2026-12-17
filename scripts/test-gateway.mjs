@@ -248,13 +248,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   const exited = once(process_, 'exit');
   t.after(async () => { process_.kill(); await exited; });
   const url = `http://127.0.0.1:${port}/mcp`;
-  let ready = false;
+  let ready = false, readiness;
   for (let i = 0; i < 100 && process_.exitCode === null; i++) {
-    const response = await fetch(url + '/direct', { method: 'HEAD' }).catch(() => undefined);
-    if (response?.status === 405 && response.headers.get('allow')?.includes('POST')) { ready = true; break; }
+    const response = await fetch(new URL('/direct/mcp', url), { method: 'HEAD' }).catch(() => undefined);
+    readiness = { status: response?.status, allow: response?.headers.get('allow') };
+    if (response?.ok || response?.status === 405) { ready = true; break; }
     await delay(100);
   }
-  assert.ok(ready, log);
+  assert.ok(ready, log + JSON.stringify(readiness));
   return { code, url };
 }
 

@@ -37,7 +37,8 @@ async function ready(port, path, signal) {
       signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
     });
     if (response.status === 404) return 'missing';
-    return response.ok || (response.status === 405 && response.headers.get('allow')?.includes('POST'));
+    // Agentgateway rejects HEAD with 405 but does not include Allow.
+    return response.ok || response.status === 405;
   } catch {
     return false;
   }
@@ -57,7 +58,7 @@ async function guestTargets(instances, active, unsupported, port, path, signal) 
     if (unsupported.get(name) === mcpPort) return;
     if (active.get(name) !== mcpPort) {
       const status = await ready(mcpPort, path, signal);
-      if (status === 'missing' && path === '/mcp/direct') {
+      if (status === 'missing' && path === '/direct/mcp') {
         unsupported.set(name, mcpPort);
         console.error(`Guest "${name}" has no direct MCP endpoint; update its guest image to use --tool-mode direct.`);
       }
@@ -185,7 +186,7 @@ async function bridge(stdio, http, signal) {
 }
 
 export async function serveGateway(executable, cwd, instances, listener, toolMode = 'code') {
-  const guestPath = toolMode === 'direct' ? '/mcp/direct' : '/mcp';
+  const guestPath = toolMode === 'direct' ? '/direct/mcp' : '/mcp';
   if (listener && (!listener.token || !/^[A-Za-z0-9._~+/-]+=*$/.test(listener.token))) {
     throw new Error('Set VIRLAND_MCP_TOKEN to a valid bearer token for --transport http');
   }

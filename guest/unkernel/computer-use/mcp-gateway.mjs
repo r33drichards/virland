@@ -38,7 +38,7 @@ export function guestGatewayConfig({ bindAddress = '127.0.0.1', port = 8080, cod
         } } },
       }],
       endpoints: [{
-        path: '/mcp/direct',
+        path: '/direct/mcp',
         prefixMode: 'always',
         server: {
           name: 'virland-direct', version: '0.2.0',

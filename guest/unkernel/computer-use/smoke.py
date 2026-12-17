@@ -236,7 +236,7 @@ printf direct-storage-ok
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp-only", action="store_true", help="stop after guest storage round trip")
-    parser.add_argument("--direct", action="store_true", help="exercise downstream tools without run_js (use a /mcp/direct URL)")
+    parser.add_argument("--direct", action="store_true", help="exercise downstream tools without run_js (use a /direct/mcp URL)")
     parser.add_argument("--url", help="Streamable HTTP MCP endpoint")
     parser.add_argument("--desktop", action="store_true", help="check the XFCE screenshot and X11 environment")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="stdio MCP command")
