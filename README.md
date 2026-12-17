@@ -28,9 +28,15 @@ wake-up with temporary guest services.
 ## Run Computer Use
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
-On Linux, supply a prebuilt Virland image. On macOS the flake bundles it, so
-omit `--wasm-image`. Building `nix build .#unkernelImage` on either platform
-requires an `aarch64-linux` builder for the guest.
+On Linux, download `computer-use.wasm` and `computer-use.wasm.sha256` from
+the [GitHub release](https://github.com/r33drichards/virland/releases) matching
+your Virland version. If the image is split, download all the numbered parts
+into the same directory and run `cat computer-use.wasm.part-* > computer-use.wasm`.
+Verify the image with `sha256sum -c computer-use.wasm.sha256`.
+
+On macOS the flake bundles the image, so omit `--wasm-image`. Building the
+image yourself with `nix build .#unkernelImage` on either platform requires
+an `aarch64-linux` builder.
 
 ```sh
 virland create work --wasm-image /path/to/computer-use.wasm --headless --idle-timeout 10m
