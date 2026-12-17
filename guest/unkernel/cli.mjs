@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { connectControl, controlSocket, messages, sendMessage } from './control.mjs';
 import { dataLockFile, diskTools, spawnDetached, withFlock } from './host.mjs';
+import { pullGuestImage } from './registry.mjs';
 import { checkGuestImage } from './image.mjs';
 import { bootImageFile, dataDiskFile, defaults, linuxHost as linux, mappings, parseOptions, sleepDirectory } from './options.mjs';
 
@@ -57,6 +58,7 @@ function usage() {
   connect NAME WINDOW_ID            Alias for attach
 
 Options for create, update and restore
+  --image REF                       Pull a registry guest on create or update
   --wasm-image PATH                 Select a prebuilt image on create or update
   --minimal                         Create a headless BusyBox guest without Nix or MCP
   --idle-timeout 10m                Hibernate after inactivity (s/m/h, 0 disables)
@@ -273,6 +275,7 @@ async function takeSnapshot(name, label) {
     if (!lastBoot) throw new Error(`Start and stop "${name}" with a Wasm image before taking a snapshot`);
     await prepareDiskTools();
     const wasmImage = await pinWasmImage(lastBoot, config.minimal);
+    if (wasmImage !== config.wasmImage) delete config.image;
     const parent = join(stateRoot, 'snapshots', name);
     await mkdir(parent, { recursive: true });
     const temporary = await mkdtemp(join(parent, '.new-'));
@@ -421,7 +424,7 @@ async function start(name, onDemand) {
       image = fileURLToPath(import.meta.resolve('unkernel/unkernel.wasm'));
     }
     if (linux && installed && image === guestImage && !existsSync(image)) {
-      throw new Error('Select a prebuilt image with --wasm-image PATH or create a --minimal instance');
+      throw new Error('Use --image REF, --wasm-image PATH or create a --minimal instance');
     }
     await startProcess(config, image, onDemand);
     for (let attempt = 0; attempt < 50; attempt++) {
@@ -589,22 +592,43 @@ async function main([command, ...args]) {
     return takeSnapshot(name, label);
   }
   if (command === 'create' || command === 'update') {
-    await withRegistryLock(async () => {
-      const creating = command === 'create';
+    const creating = command === 'create';
+    const selectors = args.filter(arg => arg === '--image' || arg === '--wasm-image');
+    if (selectors.length > 1) throw new Error('Choose only one of --image and --wasm-image');
+    const [selector] = selectors;
+    let value;
+    if (selector) {
+      const index = args.indexOf(selector);
+      value = args[index + 1];
+      if (!value || value.startsWith('-')) throw new Error(`Use ${selector} ${selector === '--image' ? 'REF' : 'PATH'}`);
+      args.splice(index, 2);
+    }
+
+    async function settings() {
       if (creating && existsSync(instancePath(name))) throw new Error(`"${name}" already exists`);
       const base = creating ? { ...defaults, name, mcpPort: undefined } : await loadConfig(name);
       if (!creating && await controlRequest(name, 'status')) throw new Error(`Stop "${name}" before updating it`);
       if (!creating) requireCold(name);
-      const index = args.indexOf('--wasm-image');
-      if (index !== -1) {
-        const path = args[index + 1];
-        if (!path || path.startsWith('--')) throw new Error('Use --wasm-image PATH');
-        args.splice(index, 2);
-        base.wasmImage = resolve(invocationDirectory, path);
-        await checkGuestImage(base.wasmImage);
+      const config = parseOptions(args, base);
+      if (config.minimal && selector) throw new Error('A minimal guest uses the bundled kernel');
+      return config;
+    }
+
+    // A multi-GiB pull must not hold the lock for all instances. Recheck
+    // the current settings and instance state under the lock before saving.
+    let pulled;
+    if (selector === '--image') {
+      await settings();
+      pulled = await pullGuestImage(stateRoot, value);
+    }
+    await withRegistryLock(async () => {
+      const config = await choosePorts(await settings());
+      if (pulled) Object.assign(config, pulled);
+      if (selector === '--wasm-image') {
+        config.wasmImage = resolve(invocationDirectory, value);
+        await checkGuestImage(config.wasmImage);
+        delete config.image;
       }
-      const config = await choosePorts(parseOptions(args, base));
-      if (config.minimal && index !== -1) throw new Error('A minimal guest uses the bundled kernel');
       if (creating && linux && !config.minimal && process.env.VIRLAND_GUEST_IMAGE) config.wasmImage ??= guestImage;
       await saveConfig(config, creating);
       console.log(`${name} ${creating ? 'created' : 'updated'}. MCP ${mcpUrl(config)}`);

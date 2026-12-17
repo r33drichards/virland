@@ -28,21 +28,22 @@ wake-up with temporary guest services.
 ## Run Computer Use
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
-On Linux, download `computer-use.wasm` and `computer-use.wasm.sha256` from
-the [GitHub release](https://github.com/r33drichards/virland/releases) matching
-your Virland version. If the image is split, download all the numbered parts
-into the same directory and run `cat computer-use.wasm.part-* > computer-use.wasm`.
-Verify the image with `sha256sum -c computer-use.wasm.sha256`.
-
-On macOS the flake bundles the image, so omit `--wasm-image`. Building the
-image yourself with `nix build .#unkernelImage` on either platform requires
-an `aarch64-linux` builder.
+On Linux, choose a published GHCR tag matching your Virland version (replace
+`v0.1.0` below). The Nix package includes the pull tools. From a checkout,
+install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
+and have Bash and tar on PATH. Pulling a guest works without a Docker daemon.
+On macOS the flake bundles the guest, so you can omit `--image`.
 
 ```sh
-virland create work --wasm-image /path/to/computer-use.wasm --headless --idle-timeout 10m
+virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.1.0 --headless --idle-timeout 10m
 virland start work --on-demand
 virland list
 ```
+
+Virland pins the resolved digest and caches the guest locally. Use
+`virland update work --image REF` on a stopped instance to select a new version.
+For a local build, use `--wasm-image /path/to/computer-use.wasm` instead.
+Building with `nix build .#unkernelImage` requires an `aarch64-linux` builder.
 
 Point your MCP client at the URL from `list`. The first request boots the
 guest. After ten idle minutes Virland saves RAM to disk and exits the VM
