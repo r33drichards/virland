@@ -13,6 +13,7 @@
   unkernelHost ? null,
   guestImage ? null,
   desktopOperations,
+  agentgateway,
 }:
 
 let
@@ -40,6 +41,7 @@ buildNpmPackage {
       (runtime + "/cli.mjs")
       (runtime + "/idl.mjs")
       (runtime + "/servers.mjs")
+      (runtime + "/gateway.mjs")
       (runtime + "/resources.mjs")
       (runtime + "/control.mjs")
       (runtime + "/desktop.mjs")
@@ -66,6 +68,7 @@ buildNpmPackage {
     runtime="$out/lib/virland"
     mkdir -p "$runtime" "$out/bin"
     cp -R *.mjs node_modules "$runtime/"
+    ln -s ${agentgateway}/bin/agentgateway "$out/lib/agentgateway"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \
       --prefix PATH : ${lib.makeBinPath [ bash crane gnutar ]} \

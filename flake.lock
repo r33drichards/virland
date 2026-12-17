@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "agentgateway": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797536867,
+        "narHash": "sha256-7jB04hiqlo3nmPmXz8SDc2CIg5EVNjrZFsExD3ulLDw=",
+        "owner": "r33drichards",
+        "repo": "agentgateway",
+        "rev": "7efefddd943d01bc74538cc9abf516e813caf4b9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "r33drichards",
+        "repo": "agentgateway",
+        "rev": "7efefddd943d01bc74538cc9abf516e813caf4b9",
+        "type": "github"
+      }
+    },
     "computer-use": {
       "flake": false,
       "locked": {
@@ -107,6 +124,7 @@
     },
     "root": {
       "inputs": {
+        "agentgateway": "agentgateway",
         "computer-use": "computer-use",
         "mcp-exec": "mcp-exec",
         "mcpjs": "mcpjs",

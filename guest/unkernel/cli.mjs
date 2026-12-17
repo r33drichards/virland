@@ -60,10 +60,20 @@ async function loadConfig(name, missingOk = false) {
   }
 }
 
-async function configs() {
+async function configs({ live = false, skipUnavailable = false } = {}) {
   const entries = await readdir(registry, { withFileTypes: true });
   const found = await Promise.all(entries.filter(entry => entry.isDirectory() && namePattern.test(entry.name))
-    .sort((a, b) => a.name.localeCompare(b.name)).map(entry => loadConfig(entry.name, true)));
+    .sort((a, b) => a.name.localeCompare(b.name)).map(async entry => {
+      try {
+        const config = await loadConfig(entry.name, true);
+        return live && config ? await inspect(config) : config;
+      } catch (error) {
+        // A supervisor can exit during discovery. Omit it until the next
+        // poll, but never return incomplete inventory for capacity checks.
+        if (skipUnavailable) return null;
+        throw error;
+      }
+    }));
   return found.filter(Boolean);
 }
 
@@ -505,7 +515,7 @@ async function execGuest(name, { argv, tty = false, user, cwd }) {
 async function main(argv) {
   const { command, input, guestArgs, help } = parseCommand(argv);
   if (help) return console.log(help);
-  if (command === 'mcp' || command === 'http') {
+  if (command === 'http' || (command === 'mcp' && input.hostOnly)) {
     const { serve } = await import('./servers.mjs');
     return serve(command, input);
   }
@@ -515,14 +525,22 @@ async function main(argv) {
   process.umask(0o077);
   await mkdir(join(stateRoot, registry), { recursive: true });
   process.chdir(stateRoot);
+  if (command === 'mcp') {
+    const { serveGateway } = await import('./gateway.mjs');
+    const executable = process.env.VIRLAND_AGENTGATEWAY || (installed
+      ? fileURLToPath(new URL('../agentgateway', import.meta.url))
+      : join(repo, 'build/agentgateway/agentgateway'));
+    return serveGateway(resolve(invocationDirectory, executable), invocationDirectory,
+      () => configs({ live: true, skipUnavailable: true }));
+  }
   if (command === 'host_resources') {
     const { hostResources } = await import('./resources.mjs');
-    const instances = await Promise.all((await configs()).map(inspect));
+    const instances = await configs({ live: true });
     console.log(JSON.stringify(await hostResources(stateRoot, instances), null, 2));
     return;
   }
   if (command === 'list') {
-    const instances = await Promise.all((await configs()).map(inspect));
+    const instances = await configs({ live: true });
     if (input.json) console.log(JSON.stringify(instances, null, 2));
     else {
       console.log('NAME\tSTATE\tMCP');

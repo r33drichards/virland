@@ -50,7 +50,7 @@ test('HTTP, MCP and CLI manage the same registry', async t => {
   assert.equal((await post('create', { name: 'dev', cpus: 2, minimal: true })).status, 200);
 
   const client = new Client({ name: 'test', version: '1' });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, 'mcp'], env: { VIRLAND_STATE_DIR: root } }));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, 'mcp', '--host-only'], env: { VIRLAND_STATE_DIR: root } }));
   t.after(() => client.close());
   assert.deepEqual((await client.listTools()).tools, discovery.tools);
   const call = (name, args) => client.callTool({ name, arguments: args });

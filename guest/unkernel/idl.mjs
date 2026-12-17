@@ -49,7 +49,9 @@ export const operations = {
   windows: operation('List guest windows', instance, { json }, { structured: true }),
   attach: operation('Show a guest window on the Mac', window, {}, { alias: 'connect' }),
   detach: operation('Hide a guest window and keep its app running', window),
-  mcp: operation('Serve host management tools over stdio', {}, {}, { local: true }),
+  mcp: operation('Serve host and running guest tools over one stdio connection', {}, {
+    hostOnly: { ...flag, description: 'Serve only the host tools without Agentgateway' },
+  }, { local: true }),
   http: operation('Serve the local HTTP API (requires VIRLAND_HTTP_TOKEN)', {},
     { port: { ...integer, maximum: 65535, description: 'Loopback port (default 8787)' } }, { local: true }),
 };

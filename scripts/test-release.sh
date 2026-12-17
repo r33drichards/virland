@@ -7,6 +7,7 @@ trap 'rm -rf "$stage"' EXIT
 tar -xzf "build/release/$name.tar.gz" -C "$stage"
 export VIRLAND_CLI="$stage/$name/bin/virland"
 export VIRLAND_STATE_DIR="$stage/state"
+unset VIRLAND_AGENTGATEWAY
 "$VIRLAND_CLI" list --json
 "$stage/$name/lib/node" --input-type=module <<'JS'
 import assert from 'node:assert/strict';
@@ -48,4 +49,5 @@ try {
 }
 JS
 "$VIRLAND_CLI" inspect smoke
+"$stage/$name/lib/node" --test scripts/test-gateway.mjs
 node --test scripts/test-hibernate.mjs

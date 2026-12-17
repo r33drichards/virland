@@ -9,8 +9,10 @@ a terminal and an MCP server.
 
 Download the archive for your host and `SHA256SUMS` from
 [GitHub Releases](https://github.com/r33drichards/virland/releases).
-Each archive contains the CLI, host MCP server, HTTP server, Node runtime,
-dependencies and minimal Linux guest. Keep the extracted directory together.
+Each archive built from this revision contains the CLI, MCP and HTTP servers,
+the pinned [Agentgateway fork](https://github.com/r33drichards/agentgateway/tree/7efefddd943d01bc74538cc9abf516e813caf4b9),
+Node runtime, dependencies and minimal Linux guest. Keep the extracted
+directory together.
 
 | Host | Archive |
 | --- | --- |
@@ -77,22 +79,34 @@ Virland pins the resolved digest and caches the guest locally. Use
 For a local build, use `--wasm-image /path/to/computer-use.wasm` instead.
 Building with `nix build .#unkernelImage` requires an `aarch64-linux` builder.
 
-Point your MCP client at the URL from `list`. The first request boots the
-guest. After ten idle minutes Virland saves RAM to disk and exits the VM
-process. A small per-instance listener stays on loopback to resume the guest
-on the next request. `virland start work` wakes it immediately.
+With `--on-demand`, the first request to the URL from `list` boots the guest.
+To make its tools available through [the shared MCP connection](#mcp-over-stdio),
+run `virland start work` or call the host `start` tool. After ten idle minutes
+Virland saves RAM to disk and exits the VM process. A small per-instance
+listener stays on loopback to resume the guest on the next direct request.
 
 See the [Unkernel guide](docs/unkernel.md) for lifecycle commands, desktop
 settings, disk snapshots and recovery.
 
 ## Manage Virland from MCP or HTTP
 
-The host API manages the same instances as the CLI. The MCP URL shown by
-`virland list` belongs to the guest and serves computer-use tools. Both host
-servers work with minimal guests too.
+Run `virland mcp` for one stdio connection to the host and all running
+MCP-enabled guests. The local HTTP API serves host operations. Both interfaces
+can manage minimal guests, which have no built-in MCP server.
 
-From a checkout or binary archive, run `npm ci --prefix guest/unkernel --ignore-scripts`
-before starting either server. The Nix package includes the dependencies.
+Binary archives built from this revision and the Nix package include the
+gateway and Node dependencies. From a checkout, prepare them once with
+Node.js, npm, Git, rustup, a C/C++ toolchain, CMake and Perl.
+
+```sh
+npm ci --prefix guest/unkernel --ignore-scripts
+scripts/prepare-agentgateway.sh
+```
+
+The script builds the fork revision pinned in `flake.lock`. To use an existing
+build of that fork, set `VIRLAND_AGENTGATEWAY` to its executable path.
+`virland mcp --host-only` and `virland http` work without the gateway.
+
 Set `VIRLAND_STATE_DIR` consistently if you override the default registry.
 Only grant access to trusted clients. They can run commands inside guests,
 select host image paths, restore disks and archive instances.
@@ -116,8 +130,8 @@ excludes reserved blocks. Images on other filesystems need separate checks.
 
 ### MCP over stdio
 
-Configure the client to launch `virland mcp`. Use an absolute path to
-`scripts/virland` for a checkout. For example, with an installed CLI:
+Configure a single MCP server. Use an absolute path to `scripts/virland` for
+a checkout or the following configuration for an installed CLI.
 
 ```json
 {
@@ -126,6 +140,26 @@ Configure the client to launch `virland mcp`. Use an absolute path to
   }
 }
 ```
+
+1. Call `host_resources` and `list` to check capacity and existing instances.
+2. Use `create` for a new instance and `start` with `{"name":"work"}` to boot
+   or resume it. Allow up to five minutes per request for an image download
+   or cold boot in the client's timeout settings.
+3. Refresh `tools/list` on `notifications/tools/list_changed`. Once the guest
+   MCP server is ready, tools such as `work_run_js` appear alongside the host
+   tools. Clients that ignore notifications can request the list again on
+   the same connection. Guest tools disappear on stop or hibernation.
+
+Discovery checks the registry every second and skips sleeping and on-demand
+guests until they are running. The URLs from `list` still work for direct
+guest access. Wait for a stopped guest's tools to disappear before reusing
+its name. Closing stdio shuts down the private local gateway and leaves the
+VMs running.
+
+For MCP-JS tasks, negotiate protocol `2025-11-25` with
+`"capabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}`.
+Pass the returned `taskId` unchanged to `tasks/get` or `tasks/cancel` on the
+same connection. The gateway uses the guest prefix to route task requests.
 
 ### Local HTTP
 
@@ -166,20 +200,22 @@ at runtime. Use `scripts/virland create --help` to see the generated options.
 To add an operation, declare it in `operations` and implement its behavior
 in [cli.mjs](guest/unkernel/cli.mjs). Each server call runs the same command
 in an isolated child process. Mark CLI-only commands or options with
-`local: true`. Run `node --test guest/unkernel/test-interfaces.mjs scripts/test-hibernate.mjs`
-to check interface parity and the guest lifecycle.
+`local: true`. Run `node --test guest/unkernel/test-interfaces.mjs scripts/test-hibernate.mjs scripts/test-gateway.mjs`
+to check interface parity, the guest lifecycle and gateway discovery.
 
 ## Build and publish binaries
 
 Branches under `release/` run the three builds and tests without publishing.
 Pushing any Git tag triggers [the release workflow](.github/workflows/release-binaries.yml).
-Native runners build and unpack each archive, exercise all three executables,
-and run the guest lifecycle test. Once all targets pass, the workflow creates
-or updates the GitHub Release for that tag with the archives and SHA-256
-checksums. Rerunning a tag replaces matching release assets.
+Native runners build and unpack each archive, exercise all three commands,
+and test guest discovery, task routing and the guest lifecycle. Once all
+targets pass, the workflow creates or updates the GitHub Release for that
+tag with the archives and SHA-256 checksums. Rerunning a tag replaces
+matching release assets.
 
-To reproduce a build locally, install Node.js 24.22.3 with npm, a C compiler,
-curl, patch and tar. On macOS install the Xcode command-line tools for Swift.
+To reproduce a build locally, install Node.js 24.22.3 with npm, Git, rustup,
+a C/C++ toolchain, CMake, Perl, curl, patch and tar. The build script prepares
+Agentgateway. On macOS install the Xcode command-line tools for Swift.
 Run these commands from the repository root:
 
 ```sh
