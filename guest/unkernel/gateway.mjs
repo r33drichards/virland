@@ -12,16 +12,16 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { namePattern, tools } from './idl.mjs';
 
-// A period cannot occur in a VM name. Keep the existing public host tool names.
+// A period cannot occur in a VM name. Stdio strips this prefix for compatibility.
 const host = 'virland.host';
 const prefix = host + '_';
 const hostTools = new Set(tools.map(tool => tool.name));
 const loopback = '127.0.0.1';
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 
-async function localPort() {
+async function localPort(requested = 0) {
   const probe = createServer();
-  probe.listen(0, loopback);
+  probe.listen(requested, loopback);
   await once(probe, 'listening');
   const { port } = probe.address();
   await new Promise(resolve => probe.close(resolve));
@@ -61,10 +61,19 @@ function configuration(port, token) {
       session: { key: randomBytes(32).toString('hex') },
       mcp: { dynamicTargets: true, sessionTasks: true, sessionTtl: '24h' },
     },
-    gateways: { local: { bindAddress: loopback, port } },
+    gateways: {
+      local: {
+        bindAddress: loopback, port,
+        // Route authentication can reject a request before route response filters run.
+        transformations: {
+          response: { set: { 'www-authenticate': `response.code == 401 ? 'Bearer realm="virland"' : null` } },
+        },
+      },
+    },
     mcp: {
       gateways: ['local'],
       prefixMode: 'always',
+      dnsRebindingProtection: true,
       // A VM may close its event stream before it leaves the registry.
       failureMode: 'failOpen',
       policies: {
@@ -146,15 +155,18 @@ async function bridge(stdio, http, signal) {
   await stdio.start();
 }
 
-export async function serveGateway(executable, cwd, instances) {
+export async function serveGateway(executable, cwd, instances, listener) {
+  if (listener && (!listener.token || !/^[A-Za-z0-9._~+/-]+=*$/.test(listener.token))) {
+    throw new Error('Set VIRLAND_MCP_TOKEN to a valid bearer token for --transport http');
+  }
   try {
     await access(executable, constants.X_OK);
   } catch {
     throw new Error('Agentgateway is missing. Run scripts/prepare-agentgateway.sh in a checkout, or use mcp --host-only.');
   }
-  const port = await localPort();
+  const port = await localPort(listener?.port);
   const url = new URL(`http://${loopback}:${port}/mcp`);
-  const token = randomBytes(32).toString('hex');
+  const token = listener?.token ?? randomBytes(32).toString('hex');
   const config = configuration(port, token);
   const directory = await mkdtemp(join(tmpdir(), 'virland-mcp-'));
   const file = join(directory, 'config.yaml');
@@ -162,16 +174,10 @@ export async function serveGateway(executable, cwd, instances) {
   const controller = new AbortController();
   const { signal } = controller;
   const stop = () => controller.abort();
-  const stdio = new StdioServerTransport();
-  const http = new StreamableHTTPClientTransport(url, {
-    requestInit: { headers: { authorization: 'Bearer ' + token } },
-  });
+  let stdio, http;
   let child, exited;
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
-  process.stdin.once('end', stop);
-  process.stdout.once('error', stop);
-  stdio.onclose = stop;
   try {
     let active = await guestTargets(await instances(), new Map(), port, signal);
     await configure(file, config, active);
@@ -189,7 +195,19 @@ export async function serveGateway(executable, cwd, instances) {
       });
     });
     await waitForGateway(readiness, signal);
-    await bridge(stdio, http, signal);
+    if (listener) {
+      // Agentgateway owns HTTP sessions, including GET event streams and DELETE.
+      console.error(`Virland MCP listening at ${url}`);
+    } else {
+      stdio = new StdioServerTransport();
+      http = new StreamableHTTPClientTransport(url, {
+        requestInit: { headers: { authorization: 'Bearer ' + token } },
+      });
+      process.stdin.once('end', stop);
+      process.stdout.once('error', stop);
+      stdio.onclose = stop;
+      await bridge(stdio, http, signal);
+    }
     while (!signal.aborted) {
       await delay(1000, undefined, { signal });
       const guests = await guestTargets(await instances(), active, port, signal);
@@ -203,11 +221,11 @@ export async function serveGateway(executable, cwd, instances) {
     if (signal.reason.name !== 'AbortError') throw signal.reason;
   } finally {
     stop();
-    await stdio.close();
-    if (http.sessionId && child?.exitCode === null) {
+    await stdio?.close();
+    if (http?.sessionId && child?.exitCode === null) {
       await Promise.race([http.terminateSession().catch(() => {}), delay(500, undefined, { ref: false })]);
     }
-    await http.close();
+    await http?.close();
     if (child?.pid && child.exitCode === null && !child.signalCode) {
       child.kill('SIGTERM');
       const timer = setTimeout(() => child.kill('SIGKILL'), 1000);

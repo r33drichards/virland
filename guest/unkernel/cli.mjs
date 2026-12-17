@@ -515,6 +515,9 @@ async function execGuest(name, { argv, tty = false, user, cwd }) {
 async function main(argv) {
   const { command, input, guestArgs, help } = parseCommand(argv);
   if (help) return console.log(help);
+  // Never pass the MCP bearer token to Agentgateway, host tools or guest supervisors.
+  const mcpToken = process.env.VIRLAND_MCP_TOKEN;
+  delete process.env.VIRLAND_MCP_TOKEN;
   if (command === 'http' || (command === 'mcp' && input.hostOnly)) {
     const { serve } = await import('./servers.mjs');
     return serve(command, input);
@@ -530,8 +533,9 @@ async function main(argv) {
     const executable = process.env.VIRLAND_AGENTGATEWAY || (installed
       ? fileURLToPath(new URL('../agentgateway', import.meta.url))
       : join(repo, 'build/agentgateway/agentgateway'));
+    const listener = input.transport === 'http' ? { port: input.port ?? 8788, token: mcpToken } : undefined;
     return serveGateway(resolve(invocationDirectory, executable), invocationDirectory,
-      () => configs({ live: true, skipUnavailable: true }));
+      () => configs({ live: true, skipUnavailable: true }), listener);
   }
   if (command === 'host_resources') {
     const { hostResources } = await import('./resources.mjs');

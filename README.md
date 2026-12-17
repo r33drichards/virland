@@ -90,9 +90,11 @@ settings, disk snapshots and recovery.
 
 ## Manage Virland from MCP or HTTP
 
-Run `virland mcp` for one stdio connection to the host and all running
-MCP-enabled guests. The local HTTP API serves host operations. Both interfaces
-can manage minimal guests, which have no built-in MCP server.
+Run `virland mcp` for one connection to the host and all running MCP-enabled
+guests. Choose [stdio](#mcp-over-stdio) (default) or
+[Streamable HTTP](#mcp-over-streamable-http) with bearer authentication.
+The separate REST API serves host operations. All three interfaces can
+manage minimal guests, which have no built-in MCP server.
 
 Binary archives built from this revision and the Nix package include the
 gateway and Node dependencies. From a checkout, prepare them once with
@@ -113,8 +115,9 @@ select host image paths, restore disks and archive instances.
 
 ### Check capacity before provisioning
 
-Call the host MCP tool `host_resources` with `{}`, run `virland host_resources`,
-or send `POST /v1/host_resources` with `{}`. The snapshot reports CPU capacity
+Call `host_resources` over stdio or `virland.host_host_resources` over
+Streamable HTTP with `{}`. You can also run `virland host_resources` or
+send `POST /v1/host_resources` with `{}`. The snapshot reports CPU capacity
 and sampled usage in cores, memory and state filesystem space in MiB, and
 configured totals for running guests in this registry. Check it before
 creating or starting guests. Leave room for the host, disk growth and sleeping
@@ -160,6 +163,44 @@ For MCP-JS tasks, negotiate protocol `2025-11-25` with
 `"capabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}`.
 Pass the returned `taskId` unchanged to `tasks/get` or `tasks/cancel` on the
 same connection. The gateway uses the guest prefix to route task requests.
+
+### MCP over Streamable HTTP
+
+Generate a random token once and give the same value to Virland and your
+MCP client through their environments. For example, in a local shell with
+OpenSSL installed, start the server in the background and launch your
+client from that shell.
+
+```sh
+export VIRLAND_MCP_TOKEN="$(openssl rand -hex 32)"
+virland mcp --transport http --port 8788 &
+mcp_pid=$!
+```
+
+The bundled Agentgateway listens on `http://127.0.0.1:8788/mcp` by default.
+The server requires `VIRLAND_MCP_TOKEN` at startup. Send
+`Authorization: Bearer <token>` on every POST, GET event stream and DELETE.
+For Codex, use the following entry in `config.toml`.
+
+```toml
+[mcp_servers.virland]
+url = "http://127.0.0.1:8788/mcp"
+bearer_token_env_var = "VIRLAND_MCP_TOKEN"
+tool_timeout_sec = 300
+```
+
+HTTP exposes Agentgateway's `virland.host_` prefix on host tools. Call
+`virland.host_list`, `virland.host_create` and `virland.host_start` to manage
+instances. Guest tools such as `work_run_js` keep their names. Use the same
+tool-list refresh and MCP-JS task negotiation described above. The session
+ID stays valid across guest changes. A server restart requires a new session.
+
+The token grants all host and guest tools to its holder. Keep the listener
+on loopback. For remote use, forward it over SSH with
+`ssh -N -L 127.0.0.1:8788:127.0.0.1:8788 user@virland-host` and configure
+the same token on the client. Keep tokens out of URLs and logs. To rotate,
+stop the server with `kill "$mcp_pid"`, change the token in both environments
+and restart the server. `VIRLAND_HTTP_TOKEN` applies only to the REST API.
 
 ### Local HTTP
 

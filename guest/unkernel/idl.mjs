@@ -49,8 +49,10 @@ export const operations = {
   windows: operation('List guest windows', instance, { json }, { structured: true }),
   attach: operation('Show a guest window on the Mac', window, {}, { alias: 'connect' }),
   detach: operation('Hide a guest window and keep its app running', window),
-  mcp: operation('Serve host and running guest tools over one stdio connection', {}, {
-    hostOnly: { ...flag, description: 'Serve only the host tools without Agentgateway' },
+  mcp: operation('Serve host and running guest tools over stdio or Streamable HTTP', {}, {
+    transport: { ...string, description: 'stdio (default) or http (requires VIRLAND_MCP_TOKEN)' },
+    port: { ...integer, maximum: 65535, description: 'HTTP loopback port (default 8788)' },
+    hostOnly: { ...flag, description: 'Serve only the host tools over stdio without Agentgateway' },
   }, { local: true }),
   http: operation('Serve the local HTTP API (requires VIRLAND_HTTP_TOKEN)', {},
     { port: { ...integer, maximum: 65535, description: 'Loopback port (default 8787)' } }, { local: true }),
@@ -120,6 +122,12 @@ export function parseCommand([command, ...args]) {
         input[key] = Number(value);
       } else input[key] = value;
     }
+  }
+  if (command === 'mcp') {
+    const transport = input.transport ?? 'stdio';
+    if (!['stdio', 'http'].includes(transport)) throw new Error('Use --transport stdio or --transport http');
+    if (input.port && transport !== 'http') throw new Error('--port requires --transport http');
+    if (input.hostOnly && transport !== 'stdio') throw new Error('--host-only requires stdio');
   }
   if (op.argv) {
     if (!input.tty && !args[0]) throw new Error('Pass a guest command');
