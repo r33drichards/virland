@@ -226,7 +226,6 @@ function createWindow(data) {
 function update({ name, windows: list }) {
   $('#instance').textContent = name;
   document.title = (solo ? list[0]?.title || 'Window closed' : name) + ' · Virland';
-  notice(solo && !list.length ? 'This window is no longer open.' : '', !!solo);
   // A compositor can reuse a surface ID later. A tab whose application
   // has exited must not silently attach to a different window.
   if (solo && windows.size && !list.length) disconnect();
@@ -273,6 +272,10 @@ function update({ name, windows: list }) {
       canvas.remove();
       canvases.delete(id);
     }
+  }
+  // Keep a pending Copy through unrelated scene changes such as title updates.
+  if (!manualCopy || manualCopy.win !== active) {
+    notice(solo && !list.length ? 'This window is no longer open.' : '', !!solo);
   }
 }
 

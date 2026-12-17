@@ -9,11 +9,13 @@ class Tab extends EventEmitter {
   bufferedAmount = 0;
   windows = [];
   frames = [];
+  clipboard = [];
 
   send(message) {
     if (typeof message === 'string') {
       const event = JSON.parse(message);
       if (event.type === 'scene') this.windows = event.windows;
+      if (event.type === 'clipboard') this.clipboard.push(event.text);
       return;
     }
     const bytes = Buffer.from(message);
@@ -90,7 +92,7 @@ function session(t) {
     });
     patch.fill(0); // wland can reuse commit memory immediately after dispatch.
   }
-  return { open, paint, keys, closed, resized, windows, stream };
+  return { open, paint, keys, closed, resized, windows, stream, display };
 }
 
 test('desktop and pop-out share a window and its popup, with scoped damage and full replay on resume', async t => {
@@ -146,6 +148,41 @@ test('losing or closing a tab releases held keys and leaves the guest window ope
   popout.close();
   assert.deepEqual(keys, [['down', 'KeyA'], ['up', 'KeyA'], ['down', 'KeyB'], ['up', 'KeyB']]);
   assert.deepEqual(closed, []);
+});
+
+test('terminal copy replies only to the requesting view and paste uses the terminal shortcut', async t => {
+  const { open, stream, display } = session(t);
+  const desktop = open();
+  const popout = open('c1s3');
+  const actions = [];
+  display.desktop.press = (...keys) => actions.push(keys);
+  display.desktop.readClipboard = async () => 'selected text';
+  display.desktop.writeClipboard = text => { actions.push(text); return true; };
+  const select = () => stream.event(display, { type: 'selection', conn: 1, mimes: ['text/plain'] });
+  popout.request('copy', { window: 'c1s3' });
+  select();
+  select();
+  await t.waitFor(() => assert.equal(popout.clipboard.length, 1));
+  assert.deepEqual(popout.clipboard, ['selected text']);
+  assert.deepEqual(desktop.clipboard, []);
+  desktop.request('paste', { window: 'c1s5', text: popout.clipboard[0] });
+  assert.deepEqual(actions, [
+    ['ControlLeft', 'ShiftLeft', 'KeyC'], 'selected text', ['ControlLeft', 'ShiftLeft', 'KeyV'],
+  ]);
+});
+
+test('a delayed clipboard read is discarded when the user switches windows', async t => {
+  const { open, stream, display } = session(t);
+  const desktop = open();
+  const pending = Promise.withResolvers();
+  display.desktop.press = () => {};
+  display.desktop.readClipboard = () => pending.promise;
+  desktop.request('copy', { window: 'c1s3' });
+  stream.event(display, { type: 'selection', conn: 1, mimes: ['text/plain'] });
+  desktop.request('focus', { window: 'c1s5' });
+  pending.resolve('old selection');
+  await pending.promise;
+  assert.deepEqual(desktop.clipboard, []);
 });
 
 test('the visible pop-out controls resolution until closed or paused', t => {

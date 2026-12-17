@@ -35,11 +35,13 @@ export function createWebStream({ name, displays, findWindow, launch, setPointer
       case 'selection': {
         // Only forward a selection made in response to this tab's Copy.
         const client = owner;
-        if (!client || client.desktop !== desktop || !(client.copyUntil > Date.now()) ||
+        const request = client?.copy;
+        if (!request || client.desktop !== desktop || request.until <= Date.now() ||
             !ev.conn || !ev.mimes.length || ev.conn !== findWindow(client.target)?.window.conn) return;
-        client.copyUntil = 0;
+        request.until = 0;
         void desktop.readClipboard({ timeout: 2000, maxBytes: 64 * 1024 }).then(text => {
-          if (text && client === owner && client.ws.readyState === 1) {
+          // Switching windows or copying again invalidates the in-flight read.
+          if (text && client.copy === request && client.ws.readyState === 1) {
             client.ws.send(JSON.stringify({ type: 'clipboard', text }));
           }
         }, () => {});
@@ -161,7 +163,7 @@ export function createWebStream({ name, displays, findWindow, launch, setPointer
 
   function release(client) {
     if (owner !== client) return;
-    client.copyUntil = 0;
+    client.copy = undefined;
     const { desktop, keys, buttons } = client;
     for (const key of [...keys].reverse()) desktop.keyUp(key);
     for (const button of buttons) desktop.pointerUp(button);
@@ -287,8 +289,8 @@ export function createWebStream({ name, displays, findWindow, launch, setPointer
       case 'copy':
       case 'paste': {
         const copy = msg.type === 'copy';
-        if (copy) client.copyUntil = Date.now() + 2000;
-        else if (typeof msg.text !== 'string' || !desktop.writeClipboard(msg.text)) return;
+        client.copy = copy ? { until: Date.now() + 2000 } : undefined;
+        if (!copy && (typeof msg.text !== 'string' || !desktop.writeClipboard(msg.text))) return;
         const modifiers = [...client.keys].filter(k => /^(Control|Shift|Alt|Meta)/.test(k));
         for (const k of modifiers) desktop.keyUp(k);
         const keys = win.appId === 'foot' ? ['ControlLeft', 'ShiftLeft'] : ['ControlLeft'];
