@@ -41,20 +41,19 @@ in runCommand "computer-use-nixos-wasm" {
   tar -xOf ${kernelPackage} package/dist/unkernel.wasm > kernel.wasm
   image="$out/computer-use.wasm"
   offset=$(node ${../image.mjs} offset kernel.wasm)
-  # Unkernel's EROFS driver needs Zstandard with its flat memory mappings.
-  image_args=(--offset="$offset" --tar=f --quiet --workers=2 --async-queue-limit=16
-    -b4096 -zzstd -C 65536 -L kwroot -T 0 -U clear)
-  tar --numeric-owner --owner=0 --group=0 -cf - -C root . |
-    mkfs.erofs "''${image_args[@]}" "$image"
-
-  # EROFS spools tar file contents before compression. Add the closure in
-  # batches to bound space while restoring case-sensitive names from Nix.
-  sed 's|^/||' ${closure}/store-paths | split -l 64 - store-paths-
-  for paths in store-paths-*; do
-    tar --numeric-owner --owner=0 --group=0 \
-      --transform 'flags=rSh;s|~nix~case~hack~[[:digit:]]\+||g' \
-      -cf - -C / -T "$PWD/$paths" |
-      mkfs.erofs "''${image_args[@]}" --incremental=data "$image"
-  done
+  # Restore case-sensitive store names before compression. Build the entire
+  # filesystem once at offset zero, without incremental tar updates.
+  sed 's|^/||' ${closure}/store-paths > store-paths
+  tar --transform 'flags=rSh;s|~nix~case~hack~[[:digit:]]\+||g' \
+    -cf - -C / -T "$PWD/store-paths" | tar -xpf - -C root
+  # Unkernel requires Zstandard for flat memory mappings.
+  mkfs.erofs --quiet --all-root --workers=2 -b4096 -zzstd -C 65536 \
+    -L kwroot -T 0 -U clear root.erofs root
+  chmod -R u+w root
+  rm -rf root
+  truncate -s "$offset" "$image"
+  cat root.erofs >> "$image"
   node ${../image.mjs} finish kernel.wasm "$image"
+  # Read and decompress every file from the exact bytes shipped to users.
+  fsck.erofs --offset="$offset" --extract "$image"
 ''

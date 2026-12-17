@@ -61,13 +61,13 @@ wake-up with temporary guest services.
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
 On Linux, choose a published GHCR tag matching your Virland version (replace
-`v0.1.1` below). The Nix package includes the pull tools. From a checkout or binary archive,
+`v0.1.2` below). The Nix package includes the pull tools. From a checkout or binary archive,
 install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
 and have Bash and tar on PATH. Pulling a guest works without a Docker daemon.
 On macOS the Nix package bundles the guest, so you can omit `--image`.
 
 ```sh
-virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.1.1 --headless --idle-timeout 10m
+virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.1.2 --headless --idle-timeout 10m
 virland start work --on-demand
 virland list
 ```
