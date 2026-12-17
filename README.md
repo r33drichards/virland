@@ -97,6 +97,23 @@ Set `VIRLAND_STATE_DIR` consistently if you override the default registry.
 Only grant access to trusted clients. They can run commands inside guests,
 select host image paths, restore disks and archive instances.
 
+### Check capacity before provisioning
+
+Call the host MCP tool `host_resources` with `{}`, run `virland host_resources`,
+or send `POST /v1/host_resources` with `{}`. The snapshot reports CPU capacity
+and sampled usage in cores, memory and state filesystem space in MiB, and
+configured totals for running guests in this registry. Check it before
+creating or starting guests. Leave room for the host, disk growth and sleeping
+guests that may wake. These figures are advisory and reserve no capacity.
+
+CPU usage covers about 250 ms. Check `usageScope` for cgroup or system usage.
+Capacity reflects available parallelism and visible Linux cgroup v2 quotas.
+Memory headroom uses Linux MemAvailable or OS free memory, capped by visible
+cgroup v2 limits minus current charges. Used memory is capacity minus headroom,
+so charged cache can count as used. Guest allocations can overlap measured
+usage. Avoid subtracting them again from available memory. Disk availability
+excludes reserved blocks. Images on other filesystems need separate checks.
+
 ### MCP over stdio
 
 Configure the client to launch `virland mcp`. Use an absolute path to
@@ -133,7 +150,7 @@ kill "$server_pid"
 unset VIRLAND_HTTP_TOKEN
 ```
 
-`list`, `inspect`, `snapshots` and `windows` return a JSON `result`.
+`host_resources`, `list`, `inspect`, `snapshots` and `windows` return a JSON `result`.
 Other operations return `stdout`, `stderr` and `code`. Failures include
 `error` and set MCP `isError` or a non-2xx HTTP status. HTTP bodies are
 limited to 64 KiB. Each server call buffers up to 8 MiB per output stream.

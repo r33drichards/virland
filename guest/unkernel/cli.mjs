@@ -515,6 +515,12 @@ async function main(argv) {
   process.umask(0o077);
   await mkdir(join(stateRoot, registry), { recursive: true });
   process.chdir(stateRoot);
+  if (command === 'host_resources') {
+    const { hostResources } = await import('./resources.mjs');
+    const instances = await Promise.all((await configs()).map(inspect));
+    console.log(JSON.stringify(await hostResources(stateRoot, instances), null, 2));
+    return;
+  }
   if (command === 'list') {
     const instances = await Promise.all((await configs()).map(inspect));
     if (input.json) console.log(JSON.stringify(instances, null, 2));

@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { commandArgs, parseCommand, tools } from './idl.mjs';
+import { limits } from './resources.mjs';
 import { serveHttp } from './servers.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
@@ -55,9 +56,28 @@ test('HTTP, MCP and CLI manage the same registry', async t => {
   const call = (name, args) => client.callTool({ name, arguments: args });
   assert.equal((await call('inspect', { name: '../dev' })).isError, true);
   assert.equal((await call('inspect', { name: 'missing' })).isError, true);
+  const resources = (await call('host_resources', {})).structuredContent.result;
+  assert.ok(resources.cpu.capacityCores > 0);
+  assert.ok(resources.memory.availableMiB <= resources.memory.capacityMiB);
+  assert.ok(resources.stateDisk.availableMiB <= resources.stateDisk.totalMiB);
+  assert.equal(resources.runningGuests.count, 0);
+  assert.equal((await post('host_resources', { name: 'dev' })).status, 400);
+  const response = await (await post('host_resources', {})).json();
+  assert.equal(response.result.stateDisk.totalMiB, resources.stateDisk.totalMiB);
   const inspected = await call('inspect', { name: 'dev' });
   assert.equal(inspected.structuredContent.result.cpus, 2);
   const { stdout } = await promisify(execFile)(process.execPath, [cli, 'list', '--json']);
   assert.deepEqual(JSON.parse(stdout), [inspected.structuredContent.result]);
   assert.deepEqual((await (await post('list', {})).json()).result, JSON.parse(stdout));
+});
+
+test('resource limits respect CPU affinity, fractional quotas and parent memory pressure', () => {
+  assert.deepEqual(limits(4, 100, 80, []), { cores: 4, capacity: 100, available: 80 });
+  assert.deepEqual(limits(4, 100, 80, [
+    { cpu: '50000 100000', max: '60', current: '20' },
+    { cpu: 'max 100000', max: '90', current: '85' },
+  ]), { cores: 0.5, capacity: 60, available: 5 });
+  assert.deepEqual(limits(2, 100, 80, [
+    { cpu: '400000 100000', max: '30', current: '32' },
+  ]), { cores: 2, capacity: 30, available: 0 });
 });

@@ -40,6 +40,7 @@ buildNpmPackage {
       (runtime + "/cli.mjs")
       (runtime + "/idl.mjs")
       (runtime + "/servers.mjs")
+      (runtime + "/resources.mjs")
       (runtime + "/control.mjs")
       (runtime + "/desktop.mjs")
       (runtime + "/hibernate.mjs")

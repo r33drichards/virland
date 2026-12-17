@@ -66,7 +66,7 @@ export async function serveHttp(port, token) {
       return send(401, { error: 'Bearer token required' });
     }
     if (req.method === 'GET' && req.url === '/v1') return send(200, { tools });
-    const match = /^\/v1\/([a-z]+)$/.exec(req.url);
+    const match = /^\/v1\/([a-z_]+)$/.exec(req.url);
     if (!match || !validators.has(match[1])) return send(404, { error: 'Unknown operation' });
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');

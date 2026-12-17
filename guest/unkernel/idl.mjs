@@ -31,7 +31,8 @@ const operation = (description, positional = {}, options = {}, extra = {}) =>
   ({ description, positional, options, ...extra });
 
 export const operations = {
-  create: operation('Register an instance', instance, { ...images, ...guestFields }),
+  create: operation('Check host_resources first, then register an instance', instance, { ...images, ...guestFields }),
+  host_resources: operation('Check host CPU, memory, state disk and running guest allocations before provisioning', {}, {}, { structured: true }),
   list: operation('List instances and guest MCP endpoints', {}, { json }, { structured: true }),
   inspect: operation('Show settings, state path and live status', instance, {}, { structured: true }),
   update: operation('Update a stopped instance', instance, { ...images, ...settings }),
