@@ -1,3 +1,4 @@
+import { namePattern, parseCommand } from './idl.mjs';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -33,46 +34,7 @@ const prepareScript = join(repo, 'scripts/start-unkernel.sh');
 const guestScript = fileURLToPath(new URL('./supervisor.mjs', import.meta.url));
 const registry = 'instances';
 const snapshotVersion = 2;
-const namePattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const execute = promisify(execFile);
-
-function usage() {
-  console.log(`Usage: virland COMMAND
-
-  create NAME [OPTIONS]             Register an instance
-  list [--json]                     List instances and MCP endpoints
-  inspect NAME                      Show settings, state path and live status as JSON
-  update NAME [OPTIONS]             Update a stopped instance
-  start NAME [--on-demand]          Boot or resume, optionally wait for a connection
-  hibernate NAME                    Save the running guest and wake on request
-  stop NAME                         Shut down or disarm a sleeping instance
-  delete NAME                       Stop and archive an instance directory
-  snapshot NAME LABEL               Save a stopped instance's Wasm image, disk and settings
-  snapshots NAME [--json]           List saved snapshots
-  restore NAME LABEL [--as NEW_NAME] [OPTIONS]
-  exec NAME [-t] [--user USER] [--cwd DIR] [--] COMMAND [ARG...]
-  open NAME [--headless] [--] PROGRAM [ARG...]
-  windows NAME [--json]             List the guest's windows
-  attach NAME WINDOW_ID             Show a guest window on the Mac
-  detach NAME WINDOW_ID             Hide a guest window and keep its app running
-  connect NAME WINDOW_ID            Alias for attach
-
-Options for create, update and restore
-  --image REF                       Pull a registry guest on create or update
-  --wasm-image PATH                 Select a prebuilt image on create or update
-  --minimal                         Create a headless BusyBox guest without Nix or MCP
-  --idle-timeout 10m                Hibernate after inactivity (s/m/h, 0 disables)
-  --mcp-port PORT                   Host port, assigned automatically on create
-  --forward HOST:GUEST              Set extra forwards, repeat for multiple ports
-  --clear-forwards                  Remove extra forwards
-  --cpus N  --memory-mib N          Guest resources
-  --headless | --gui                Enable or omit the native windows
-  --desktop | --rootless            XFCE desktop or per-app windows
-
-Exec streams stdin, stdout and stderr and returns the guest exit code.
-Use exec NAME -t for an interactive guest shell.
-Use open NAME --headless to launch a Wayland app with its windows detached.`);
-}
 
 function instanceName(name) {
   if (!namePattern.test(name ?? '')) throw new Error('Use an instance name of 1–32 lowercase letters, digits or hyphens, starting with a letter or digit');
@@ -317,9 +279,9 @@ async function listSnapshots(name, json) {
   }
 }
 
-async function restoreSnapshot(name, label, args) {
-  const fork = args[0] === '--as';
-  const target = fork ? instanceName(args[1]) : name;
+async function restoreSnapshot(name, label, input, guestArgs) {
+  const fork = Boolean(input.as);
+  const target = fork ? instanceName(input.as) : name;
   await withRegistryLock(async () => {
     const snapshot = await loadSnapshot(name, label);
     if (snapshot.version !== snapshotVersion || typeof snapshot.config?.wasmImage !== 'string') {
@@ -334,7 +296,7 @@ async function restoreSnapshot(name, label, args) {
       if (await controlRequest(target, 'status')) throw new Error(`Stop "${target}" before restoring a disk snapshot`);
     }
     const base = { ...defaults, ...snapshot.config, ...(linux ? { headless: true } : {}), name: target, ...(fork ? { mcpPort: undefined, forwards: [] } : {}) };
-    const config = await choosePorts(parseOptions(fork ? args.slice(2) : args, base));
+    const config = await choosePorts(parseOptions(guestArgs, base));
     await prepareDiskTools();
     config.wasmImage = await pinWasmImage(config.wasmImage, config.minimal);
     const archives = join(stateRoot, 'deleted');
@@ -474,26 +436,10 @@ async function stop(name) {
   throw new Error(`"${name}" is still shutting down`);
 }
 
-function execOptions(args) {
-  const options = { type: 'exec', tty: false };
-  while (args.length) {
-    if (args[0] === '--') { args.shift(); break; }
-    if (!args[0].startsWith('-')) break;
-    const flag = args.shift();
-    if (flag === '-t' || flag === '--tty') options.tty = true;
-    else if (flag === '--user' || flag === '--cwd') {
-      const value = args.shift();
-      if (!value || value.startsWith('--')) throw new Error(`Missing argument for ${flag}`);
-      options[flag.slice(2)] = value;
-    } else throw new Error(`Unknown exec option: ${flag}`);
-  }
-  if (!args.length && !options.tty) throw new Error('Pass a guest command or use -t for a shell');
-  if (options.tty && !process.stdin.isTTY) throw new Error('-t requires a terminal');
-  return { ...options, argv: args.length ? args : ['/bin/sh'], cols: process.stdout.columns, rows: process.stdout.rows };
-}
-
-async function execGuest(name, args) {
-  const options = execOptions(args);
+async function execGuest(name, { argv, tty = false, user, cwd }) {
+  if (tty && !process.stdin.isTTY) throw new Error('-t requires a terminal');
+  const options = { type: 'exec', tty, user, cwd, argv: argv.length ? argv : ['/bin/sh'],
+    cols: process.stdout.columns, rows: process.stdout.rows };
   const status = await controlRequest(name, 'status');
   if (!status || status.phase === 'stopping') throw new Error(`"${name}" is not running`);
   const socket = await connectControl(join(instancePath(name), controlSocket));
@@ -556,8 +502,13 @@ async function execGuest(name, args) {
   }
 }
 
-async function main([command, ...args]) {
-  if (!command || command === 'help' || command === '--help' || args[0] === '--help') return usage();
+async function main(argv) {
+  const { command, input, guestArgs, help } = parseCommand(argv);
+  if (help) return console.log(help);
+  if (command === 'mcp' || command === 'http') {
+    const { serve } = await import('./servers.mjs');
+    return serve(command, input);
+  }
   if (!(linux && ['arm64', 'x64'].includes(process.arch)) && !(process.platform === 'darwin' && process.arch === 'arm64')) {
     throw new Error('Virland requires an Apple Silicon Mac or x86-64/ARM64 Linux');
   }
@@ -565,67 +516,50 @@ async function main([command, ...args]) {
   await mkdir(join(stateRoot, registry), { recursive: true });
   process.chdir(stateRoot);
   if (command === 'list') {
-    if (args.length && (args.length !== 1 || args[0] !== '--json')) throw new Error('Use list or list --json');
     const instances = await Promise.all((await configs()).map(inspect));
-    if (args[0] === '--json') console.log(JSON.stringify(instances, null, 2));
+    if (input.json) console.log(JSON.stringify(instances, null, 2));
     else {
       console.log('NAME\tSTATE\tMCP');
       for (const instance of instances) console.log(`${instance.name}\t${instance.state}\t${instance.mcp}`);
     }
     return;
   }
-  const name = instanceName(args.shift());
-  if (['update', 'restore'].includes(command) && args.includes('--minimal')) {
-    throw new Error('--minimal is only available on create');
-  }
-  if (command === 'snapshots') {
-    if (args.length && (args.length !== 1 || args[0] !== '--json')) throw new Error('Use snapshots NAME or snapshots NAME --json');
-    return listSnapshots(name, args[0] === '--json');
-  }
+  const name = instanceName(input.name);
+  if (command === 'snapshots') return listSnapshots(name, input.json);
   if (command === 'snapshot' || command === 'restore') {
-    const label = args.shift();
+    const label = input.label;
     if (!namePattern.test(label ?? '')) {
       throw new Error('Use a snapshot label of 1–32 lowercase letters, digits or hyphens, starting with a letter or digit');
     }
-    if (command === 'restore') return restoreSnapshot(name, label, args);
-    if (args.length) throw new Error('Use snapshot NAME LABEL');
+    if (command === 'restore') return restoreSnapshot(name, label, input, guestArgs);
     return takeSnapshot(name, label);
   }
   if (command === 'create' || command === 'update') {
     const creating = command === 'create';
-    const selectors = args.filter(arg => arg === '--image' || arg === '--wasm-image');
-    if (selectors.length > 1) throw new Error('Choose only one of --image and --wasm-image');
-    const [selector] = selectors;
-    let value;
-    if (selector) {
-      const index = args.indexOf(selector);
-      value = args[index + 1];
-      if (!value || value.startsWith('-')) throw new Error(`Use ${selector} ${selector === '--image' ? 'REF' : 'PATH'}`);
-      args.splice(index, 2);
-    }
+    if (input.image && input.wasmImage) throw new Error('Choose only one of --image and --wasm-image');
 
     async function settings() {
       if (creating && existsSync(instancePath(name))) throw new Error(`"${name}" already exists`);
       const base = creating ? { ...defaults, name, mcpPort: undefined } : await loadConfig(name);
       if (!creating && await controlRequest(name, 'status')) throw new Error(`Stop "${name}" before updating it`);
       if (!creating) requireCold(name);
-      const config = parseOptions(args, base);
-      if (config.minimal && selector) throw new Error('A minimal guest uses the bundled kernel');
+      const config = parseOptions(guestArgs, base);
+      if (config.minimal && (input.image || input.wasmImage)) throw new Error('A minimal guest uses the bundled kernel');
       return config;
     }
 
     // A multi-GiB pull must not hold the lock for all instances. Recheck
     // the current settings and instance state under the lock before saving.
     let pulled;
-    if (selector === '--image') {
+    if (input.image) {
       await settings();
-      pulled = await pullGuestImage(stateRoot, value);
+      pulled = await pullGuestImage(stateRoot, input.image);
     }
     await withRegistryLock(async () => {
       const config = await choosePorts(await settings());
       if (pulled) Object.assign(config, pulled);
-      if (selector === '--wasm-image') {
-        config.wasmImage = resolve(invocationDirectory, value);
+      if (input.wasmImage) {
+        config.wasmImage = resolve(invocationDirectory, input.wasmImage);
         await checkGuestImage(config.wasmImage);
         delete config.image;
       }
@@ -637,32 +571,25 @@ async function main([command, ...args]) {
   }
   if (command === 'exec') {
     await loadConfig(name);
-    return execGuest(name, args);
+    return execGuest(name, input);
   }
   if (command === 'open') {
     if ((await loadConfig(name)).minimal) throw new Error('A minimal guest has no desktop. Use exec instead');
-    const headless = args[0] === '--headless';
-    if (headless) args.shift();
-    if (args[0] === '--') args.shift();
-    if (!args[0]) throw new Error('Pass a guest program to open');
-    if (headless) {
-      const response = await controlRequest(name, 'open-detached', { argv: args }, 300_000);
+    if (input.headless) {
+      const response = await controlRequest(name, 'open-detached', { argv: input.argv }, 300_000);
       if (!response) throw new Error(`"${name}" is not running`);
       return;
     }
-    return execGuest(name, ['--user', 'root', '--', '/run/current-system/sw/bin/virland-open', ...args]);
+    return execGuest(name, { user: 'root', argv: ['/run/current-system/sw/bin/virland-open', ...input.argv] });
   }
   if (command === 'windows') {
     const config = await loadConfig(name);
-    if (args.length && (args.length !== 1 || args[0] !== '--json')) {
-      throw new Error('Use windows NAME or windows NAME --json');
-    }
     const response = await controlRequest(name, 'windows');
     const windows = (response?.windows ?? []).map(window => ({
       ...window,
       attached: window.attached ?? !config.headless,
     }));
-    if (args[0] === '--json') console.log(JSON.stringify(windows, null, 2));
+    if (input.json) console.log(JSON.stringify(windows, null, 2));
     else {
       console.log('ID\tSTATE\tAPP\tTITLE');
       for (const { id, attached, appId, title } of windows) {
@@ -672,22 +599,19 @@ async function main([command, ...args]) {
     }
     return;
   }
-  if (['attach', 'connect', 'detach'].includes(command)) {
+  if (['attach', 'detach'].includes(command)) {
     if (linux) throw new Error('Native windows require an Apple Silicon Mac');
     await loadConfig(name);
-    if (args.length !== 1) throw new Error(`Use ${command} NAME WINDOW_ID`);
-    const response = await controlRequest(name, command === 'detach' ? 'detach' : 'connect', { window: args[0] });
+    const response = await controlRequest(name, command === 'detach' ? 'detach' : 'connect', { window: input.windowId });
     if (!response) throw new Error(`"${name}" is not running`);
     return;
   }
-  if (command === 'start' && args.length === 1 && args[0] === '--on-demand') return start(name, true);
-  if (args.length) throw new Error(`Unexpected argument: ${args[0]}`);
   switch (command) {
     case 'inspect':
       console.log(JSON.stringify(await inspect(await loadConfig(name)), null, 2));
       break;
     case 'start':
-      await start(name);
+      await start(name, input.onDemand);
       break;
     case 'hibernate':
       await loadConfig(name);

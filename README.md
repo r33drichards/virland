@@ -5,6 +5,38 @@ Linux hosts (x86-64 and ARM64) run headless. Apple Silicon Macs can also
 show guest Wayland apps in native windows. The full guest includes Chromium,
 a terminal and an MCP server.
 
+## Install a binary release
+
+Download the archive for your host and `SHA256SUMS` from
+[GitHub Releases](https://github.com/r33drichards/virland/releases).
+Each archive contains the CLI, host MCP server, HTTP server, Node runtime,
+dependencies and minimal Linux guest. Keep the extracted directory together.
+
+| Host | Archive |
+| --- | --- |
+| Linux x86-64 | `virland-linux-x64.tar.gz` |
+| Linux ARM64 | `virland-linux-arm64.tar.gz` |
+| macOS Apple Silicon | `virland-darwin-arm64.tar.gz` |
+
+For example, on x86-64 Linux with glibc, GNU coreutils and util-linux:
+
+```sh
+grep '  virland-linux-x64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf virland-linux-x64.tar.gz
+export PATH="$PWD/virland-linux-x64/bin:$PATH"
+virland --help
+virland list
+```
+
+On macOS use `shasum -a 256` to compare the archive digest with
+`SHA256SUMS`. The native window host is included. The macOS release is
+ad-hoc signed and has no Apple notarization.
+
+Use `virland-mcp` as the stdio command or `virland-http --port 8787`
+with `VIRLAND_HTTP_TOKEN` set. These are shortcuts for `virland mcp` and
+`virland http`. For a full desktop guest, supply `--wasm-image PATH` on
+both Linux and macOS. Only the macOS Nix package bundles that image.
+
 ## Develop from a checkout
 
 With Node.js 24.20+ and npm, try a small Linux guest without building NixOS.
@@ -29,13 +61,13 @@ wake-up with temporary guest services.
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
 On Linux, choose a published GHCR tag matching your Virland version (replace
-`v0.1.0` below). The Nix package includes the pull tools. From a checkout,
+`v0.1.1` below). The Nix package includes the pull tools. From a checkout or binary archive,
 install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
 and have Bash and tar on PATH. Pulling a guest works without a Docker daemon.
-On macOS the flake bundles the guest, so you can omit `--image`.
+On macOS the Nix package bundles the guest, so you can omit `--image`.
 
 ```sh
-virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.1.0 --headless --idle-timeout 10m
+virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.1.1 --headless --idle-timeout 10m
 virland start work --on-demand
 virland list
 ```
@@ -52,3 +84,91 @@ on the next request. `virland start work` wakes it immediately.
 
 See the [Unkernel guide](docs/unkernel.md) for lifecycle commands, desktop
 settings, disk snapshots and recovery.
+
+## Manage Virland from MCP or HTTP
+
+The host API manages the same instances as the CLI. The MCP URL shown by
+`virland list` belongs to the guest and serves computer-use tools. Both host
+servers work with minimal guests too.
+
+From a checkout or binary archive, run `npm ci --prefix guest/unkernel --ignore-scripts`
+before starting either server. The Nix package includes the dependencies.
+Set `VIRLAND_STATE_DIR` consistently if you override the default registry.
+Only grant access to trusted clients. They can run commands inside guests,
+select host image paths, restore disks and archive instances.
+
+### MCP over stdio
+
+Configure the client to launch `virland mcp`. Use an absolute path to
+`scripts/virland` for a checkout. For example, with an installed CLI:
+
+```json
+{
+  "mcpServers": {
+    "virland": { "command": "virland", "args": ["mcp"] }
+  }
+}
+```
+
+### Local HTTP
+
+Generate a token in your shell, then start the server on IPv4 loopback.
+The default port is 8787. Every request requires the bearer token.
+
+```sh
+export VIRLAND_HTTP_TOKEN="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")"
+scripts/virland http --port 8787 &
+server_pid=$!
+```
+
+After the listening message, use the same shell to discover operations and
+invoke one. Each POST body is the same object passed as MCP tool arguments.
+
+```sh
+api=http://127.0.0.1:8787/v1
+curl -H "Authorization: Bearer $VIRLAND_HTTP_TOKEN" "$api"
+curl -H "Authorization: Bearer $VIRLAND_HTTP_TOKEN" --json '{}' "$api/list"
+curl -H "Authorization: Bearer $VIRLAND_HTTP_TOKEN" --json '{"name":"dev"}' "$api/inspect"
+kill "$server_pid"
+unset VIRLAND_HTTP_TOKEN
+```
+
+`list`, `inspect`, `snapshots` and `windows` return a JSON `result`.
+Other operations return `stdout`, `stderr` and `code`. Failures include
+`error` and set MCP `isError` or a non-2xx HTTP status. HTTP bodies are
+limited to 64 KiB. Each server call buffers up to 8 MiB per output stream.
+For `exec` and `open`, pass an argument array such as
+`{"name":"dev","argv":["uname","-m"]}`. Use the CLI for streaming stdin
+and interactive terminals.
+
+### Shared interface definition
+
+[The IDL](guest/unkernel/idl.mjs) uses JSON Schema fields with CLI metadata.
+It generates command parsing, help, MCP tool discovery and HTTP operations
+at runtime. Use `scripts/virland create --help` to see the generated options.
+To add an operation, declare it in `operations` and implement its behavior
+in [cli.mjs](guest/unkernel/cli.mjs). Each server call runs the same command
+in an isolated child process. Mark CLI-only commands or options with
+`local: true`. Run `node --test guest/unkernel/test-interfaces.mjs scripts/test-hibernate.mjs`
+to check interface parity and the guest lifecycle.
+
+## Build and publish binaries
+
+Branches under `release/` run the three builds and tests without publishing.
+Pushing any Git tag triggers [the release workflow](.github/workflows/release-binaries.yml).
+Native runners build and unpack each archive, exercise all three executables,
+and run the guest lifecycle test. Once all targets pass, the workflow creates
+or updates the GitHub Release for that tag with the archives and SHA-256
+checksums. Rerunning a tag replaces matching release assets.
+
+To reproduce a build locally, install Node.js 24.22.3 with npm, a C compiler,
+curl, patch and tar. On macOS install the Xcode command-line tools for Swift.
+Run these commands from the repository root:
+
+```sh
+scripts/build-release.sh
+scripts/test-release.sh
+```
+
+The archive for your current platform is in `build/release/`. The test
+uses a temporary registry and the bundled minimal guest.

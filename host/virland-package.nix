@@ -32,12 +32,14 @@ let
 in
 buildNpmPackage {
   pname = "virland";
-  version = "0.1.0";
+  version = "0.1.1";
 
   src = lib.fileset.toSource {
     root = runtime;
     fileset = lib.fileset.unions [
       (runtime + "/cli.mjs")
+      (runtime + "/idl.mjs")
+      (runtime + "/servers.mjs")
       (runtime + "/control.mjs")
       (runtime + "/desktop.mjs")
       (runtime + "/hibernate.mjs")
