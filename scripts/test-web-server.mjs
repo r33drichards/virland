@@ -34,7 +34,10 @@ test('desktop shell, individual windows and rejected upgrades never wake a guest
   for (const path of ['/', '/windows/c1s3', '/windows/hc3s12']) {
     assert.equal(await (await fetch(origin + path)).text(), html);
   }
-  for (const [path, type] of [['/app.mjs', 'text/javascript'], ['/styles.css', 'text/css'], ['/favicon.svg', 'image/svg+xml']]) {
+  for (const [path, type] of [
+    ['/app.mjs', 'text/javascript'], ['/pointer.mjs', 'text/javascript'],
+    ['/styles.css', 'text/css'], ['/favicon.svg', 'image/svg+xml'],
+  ]) {
     const asset = await fetch(origin + path, { method: 'HEAD' });
     assert.equal(asset.status, 200);
     assert.equal(asset.headers.get('content-type').split(';')[0], type);

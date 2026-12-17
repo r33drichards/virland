@@ -1,9 +1,12 @@
+import { pointerInput } from './pointer.mjs';
+
 const $ = selector => document.querySelector(selector);
 const main = $('main'), tasks = $('#tasks'), menu = $('#launcher');
 const solo = location.pathname.match(/^\/windows\/(h?c\d+s\d+)$/)?.[1];
 const apple = /Mac|iPhone|iPad/.test(navigator.platform);
 const windows = new Map(), canvases = new Map();
 let ws, active, top = 0, reconnect = 500, reconnectTimer, noticeTimer, resizeTimer;
+let manualCopy;
 document.body.classList.toggle('solo', !!solo);
 
 function send(type, fields) {
@@ -16,18 +19,37 @@ function subscribe() {
 }
 
 function notice(message, back = false) {
+  manualCopy = undefined;
   clearTimeout(noticeTimer);
   $('#notice').hidden = !message;
   $('#notice span').textContent = message ?? '';
   $('#notice a').hidden = !back;
 }
 
-function warn(message) {
+function warn(message, duration = 3000) {
   notice(message);
-  noticeTimer = setTimeout(() => notice(), 3000);
+  noticeTimer = setTimeout(() => notice(), duration);
+}
+
+// The guest replies asynchronously. If the browser needs a fresh user
+// gesture, let the next native Copy event carry this selection instead.
+async function copySelection(win, text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    if (!win || win !== active || !document.hasFocus()) return;
+    warn(`Press ${apple ? '⌘C' : 'Ctrl+C'} again to copy the selected text.`, 6000);
+    manualCopy = { win, text };
+  }
+}
+
+function resetInput() {
+  for (const win of windows.values()) win.resetPointer();
+  if (manualCopy) notice();
 }
 
 function disconnect() {
+  resetInput();
   clearTimeout(reconnectTimer);
   ws.onclose = null;
   ws.close();
@@ -47,10 +69,11 @@ function connect() {
     if (message.type === 'scene') update(message);
     if (message.type === 'error') warn(message.message);
     if (message.type === 'clipboard' && document.hasFocus()) {
-      navigator.clipboard?.writeText(message.text).catch(() => warn('The browser blocked clipboard access.'));
+      void copySelection(active, message.text);
     }
   };
   ws.onclose = () => {
+    resetInput();
     document.body.classList.remove('online');
     notice('Reconnecting…');
     reconnectTimer = setTimeout(connect, reconnect);
@@ -164,33 +187,6 @@ function drag(win, handle, resizing) {
   };
 }
 
-function pointerInput(win) {
-  const { content, scene, id } = win;
-  const coords = e => {
-    const rect = scene.getBoundingClientRect();
-    return { window: id, x: (e.clientX - rect.x) * win.data.width / rect.width,
-      y: (e.clientY - rect.y) * win.data.height / rect.height };
-  };
-  content.oncontextmenu = e => e.preventDefault();
-  content.onpointermove = e => send('move', coords(e));
-  content.onpointerleave = () => send('leave', { window: id });
-  content.onpointercancel = () => send('blur');
-  content.onpointerdown = content.onpointerup = e => {
-    const down = e.type === 'pointerdown';
-    e.preventDefault();
-    if (down) {
-      foreground(win);
-      content.setPointerCapture(e.pointerId);
-    }
-    send('button', { ...coords(e), code: [272, 274, 273][e.button], down });
-  };
-  content.onwheel = e => {
-    e.preventDefault();
-    const unit = [100, 3, 1][e.deltaMode] || 100;
-    send('scroll', { ...coords(e), dx: e.deltaX / unit, dy: e.deltaY / unit });
-  };
-}
-
 function createWindow(data) {
   const { id } = data;
   const el = $('#frame').content.firstElementChild.cloneNode(true);
@@ -219,7 +215,7 @@ function createWindow(data) {
   el.addEventListener('pointerdown', e => {
     if (!win.content.contains(e.target) && !e.target.closest('button, a')) foreground(win);
   }, true);
-  pointerInput(win);
+  win.resetPointer = pointerInput(win, foreground, send);
   task.onclick = () => active === win ? minimize(win) : foreground(win);
   windows.set(id, win);
   tasks.append(task);
@@ -288,8 +284,12 @@ function resizeAll() {
   }, 100);
 }
 window.addEventListener('resize', resizeAll);
-window.addEventListener('blur', () => send('blur'));
+window.addEventListener('blur', () => {
+  resetInput();
+  send('blur');
+});
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden) resetInput();
   subscribe();
   if (!document.hidden && solo) resizeAll();
 });
@@ -303,6 +303,7 @@ for (const button of document.querySelectorAll('[data-launch]')) {
   };
 }
 document.addEventListener('pointerdown', e => {
+  if (manualCopy) notice();
   if (!menu.contains(e.target)) {
     menu.open = false;
     document.activeElement.blur();
@@ -325,6 +326,10 @@ document.onkeydown = document.onkeyup = e => {
   if (e.target.closest('a, button, summary')?.matches(':focus-visible') && ['Enter', 'Space', 'Tab'].includes(e.code)) return;
   if (e.isComposing || !e.code) return;
   const terminal = active.data.appId === 'foot';
+  if (manualCopy && e.type === 'keydown' && !e.repeat && !/^(Control|Shift|Alt|Meta)/.test(e.code)) {
+    if (manualCopy.win === active && e.code === 'KeyC' && (apple ? e.metaKey : e.ctrlKey)) return;
+    notice();
+  }
   if ((apple && e.metaKey) || (e.ctrlKey && (!terminal || e.shiftKey))) {
     if (e.code === 'KeyV') return; // let the browser deliver a paste event
     if (e.code === 'KeyC') {
@@ -338,6 +343,12 @@ document.onkeydown = document.onkeyup = e => {
   e.preventDefault();
   if (e.repeat) return;
   send('key', { window: active.id, code: e.code, down: e.type === 'keydown' });
+};
+document.oncopy = e => {
+  if (!e.isTrusted || !manualCopy || manualCopy.win !== active || !e.clipboardData) return;
+  e.preventDefault();
+  e.clipboardData.setData('text/plain', manualCopy.text);
+  notice();
 };
 document.onpaste = e => {
   if (!active || menu.open) return;

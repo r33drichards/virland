@@ -78,9 +78,12 @@ be combined with `--web-port`. Minimal guests have no Wayland session.
   scales its view until the tab is hidden or closed. Closing a browser tab
   keeps the app running. The **Close window** button asks the app to quit
   that window in every view.
-- Click a window to send it keyboard and pointer input. Use Ctrl+C and Ctrl+V
-  for plain text (Ctrl+Shift+C and Ctrl+Shift+V in foot), or Command+C and
-  Command+V on a Mac. The browser may require clipboard permission.
+- Click a window to send it keyboard and pointer input. In the terminal,
+  drag to select text even when a program like Codex handles the mouse.
+  Clicks and scrolling still go to the program.
+- Use Ctrl+C and Ctrl+V for plain text (Ctrl+Shift+C and Ctrl+Shift+V in
+  foot), or Command+C and Command+V on a Mac. If the browser blocks the
+  clipboard write, follow the prompt to press Copy a second time.
   Desktop automation and browser views share input focus on each display.
 
 The viewer is off by default. Use `virland update desk --web-port 18082`
