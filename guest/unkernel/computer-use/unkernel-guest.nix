@@ -7,6 +7,38 @@
 }:
 
 let
+  # The Unkernel guest is always ARM64, independent of the host architecture.
+  codexVersion = "0.178.0";
+  codex = pkgs.stdenvNoCC.mkDerivation {
+    pname = "codex";
+    version = codexVersion;
+    src = pkgs.fetchurl {
+      url = "https://registry.npmjs.org/@openai/codex/-/codex-${codexVersion}-linux-arm64.tgz";
+      hash = "sha512-gWK0bE5DGVbjihSwp/gC60ihEdEx+Sdyth1mR8xojzFkLIjG24qP+5wKHPCm18/yYvudQKiey0z9KxC+ZsY5kQ==";
+    };
+    nativeBuildInputs = [
+      pkgs.autoPatchelfHook
+      pkgs.makeWrapper
+      pkgs.installShellFiles
+    ];
+    buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+    installPhase = ''
+      # Keep the CLI alongside its package manifest, helpers and resources.
+      mkdir -p "$out/libexec" "$out/bin"
+      cp -r vendor/aarch64-unknown-linux-musl "$out/libexec/codex"
+      cli="$out/libexec/codex/bin/codex"
+      makeWrapper "$cli" "$out/bin/codex" --prefix PATH : "$out/libexec/codex/codex-path"
+      installShellCompletion --cmd codex \
+        --bash <("$cli" completion bash) \
+        --fish <("$cli" completion fish) \
+        --zsh <("$cli" completion zsh)
+    '';
+    doInstallCheck = true;
+    installCheckPhase = ''
+      test "$("$out/bin/codex" --version)" = "codex-cli ${codexVersion}"
+      "$out/libexec/codex/codex-path/rg" --version
+    '';
+  };
   desktopService = "computer-use-desktop.service";
   startDesktop = pkgs.writeShellScript "computer-use-unkernel-session" ''
     export VIRLAND_TERMINAL_SHELL=${pkgs.zsh}/bin/zsh
@@ -103,7 +135,7 @@ in
   ];
   environment.systemPackages = [
     openWindow
-    pkgs.codex
+    codex
     pkgs.htop
   ];
   environment.etc."codex/config.toml".text = ''
