@@ -33,7 +33,7 @@ let
 in
 buildNpmPackage {
   pname = "virland";
-  version = "0.2.0";
+  version = "0.3.0";
 
   src = lib.fileset.toSource {
     root = runtime;
@@ -52,6 +52,9 @@ buildNpmPackage {
       (runtime + "/image.mjs")
       (runtime + "/options.mjs")
       (runtime + "/registry.mjs")
+      (runtime + "/web-server.mjs")
+      (runtime + "/web-stream.mjs")
+      (runtime + "/public")
       (runtime + "/package.json")
       (runtime + "/package-lock.json")
     ];
@@ -67,7 +70,7 @@ buildNpmPackage {
     runHook preInstall
     runtime="$out/lib/virland"
     mkdir -p "$runtime" "$out/bin"
-    cp -R *.mjs node_modules "$runtime/"
+    cp -R *.mjs node_modules public "$runtime/"
     ln -s ${agentgateway}/bin/agentgateway "$out/lib/agentgateway"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \

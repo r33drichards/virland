@@ -1,8 +1,8 @@
 # NixOS with Unkernel
 
 Virland runs the same AArch64 guest on x86-64 Linux, ARM64 Linux and Apple
-Silicon macOS. Windows are headless on Linux. macOS can also show each
-Wayland app in a native window.
+Silicon macOS. Both hosts can show a rootless Wayland desktop in the browser.
+macOS can also show each Wayland app in a native window.
 
 ## Install
 
@@ -48,6 +48,53 @@ update with the tag again. A failed pull leaves the previous settings intact.
 Run `node --test scripts/test-registry.mjs` to exercise pulls against a
 temporary local registry with crane.
 
+## Browser desktop and individual tabs
+
+Enable `--web-port` for a managed, full rootless guest. On Linux, add `--image REF` or
+`--wasm-image /path/to/computer-use.wasm` on create if the image is not
+already configured.
+
+```sh
+virland create desk --rootless --headless --web-port 18082 --idle-timeout 10m
+virland start desk --on-demand
+virland list
+```
+
+Open [the desktop](http://127.0.0.1:18082/desktop). The first connection
+boots or resumes the guest. The browser draws the desktop and window frames.
+`--headless` suppresses native Mac windows and leaves the browser available.
+The separate `--desktop` mode runs XFCE inside one Xwayland window and cannot
+be combined with `--web-port`. Minimal guests have no Wayland session.
+
+- Use **Applications** or the dock icons to launch a terminal or Chromium.
+  Other apps launched with `virland open desk PROGRAM` also appear here.
+- Drag a title bar to move a window or its lower-right corner to resize it.
+  Double-click the title bar to maximize or restore. Click a window in the
+  dock to switch to it or minimize it.
+- Click **Open in new tab** on a title bar to see the same window by itself.
+  The URL is `/windows/ID` with the ID from `virland windows desk`. IDs belong
+  to the current session. Popups and menus travel with the window.
+- The visible standalone tab controls the guest window size. The desktop
+  scales its view until the tab is hidden or closed. Closing a browser tab
+  keeps the app running. The **Close window** button asks the app to quit
+  that window in every view.
+- Click a window to send it keyboard and pointer input. In the terminal,
+  drag to select text even when a program like Codex handles the mouse.
+  Clicks and scrolling still go to the program.
+- Use Ctrl+C and Ctrl+V for plain text (Ctrl+Shift+C and Ctrl+Shift+V in
+  foot), or Command+C and Command+V on a Mac. If the browser blocks the
+  clipboard write, follow the prompt to press Copy a second time.
+  Desktop automation and browser views share input focus on each display.
+
+The viewer is off by default. Use `virland update desk --web-port 18082`
+on a stopped instance to enable it, or use `--web-port 0` to disable it.
+`virland inspect desk` reports the URL in `web`. A snapshot restored with
+`--as` starts with the viewer disabled unless you specify another port.
+
+The server listens on `127.0.0.1` and checks the browser origin. There is
+no login. Any local user or program with access to this listener can control
+the guest, including windows on the detached display. Keep the port private.
+
 ## Hibernate and wake on demand
 
 On Linux, add `--image REF` or `--wasm-image PATH` to the create command
@@ -85,7 +132,9 @@ Auto-hibernation is off by default. For an existing stopped instance, run
 hours (`30s`, `10m`, `1h`), or `0` to disable. The timer starts after the last
 command, HTTP response or forwarded TCP connection ends. Idle HTTP keep-alive
 sockets do not count. An open streaming response (including an SSE subscription),
-an interactive shell, or a long-lived TCP connection keeps the VM awake.
+an interactive shell, a browser viewer, or a long-lived TCP connection keeps
+the VM awake. Hidden browser tabs pause pixel updates but keep their connections.
+Close all viewer tabs before running `virland hibernate`.
 Attached macOS windows defer automatic sleep. Use `--headless` for unattended
 instances. Background tasks inside the guest can be frozen even when they
 are computing. Disable the timer for jobs that must continue without clients.
@@ -326,7 +375,7 @@ window. Call `getWindows` through `run_js` for the same window IDs used by
 the CLI, then pass `windowId` to select one. Omitting it selects the focused
 guest window. Screenshots and input share window-relative coordinates.
 Detached windows remain available to the tool, and the automation pointer
-appears in screenshots and attached Mac windows.
+appears in screenshots, browser views and attached Mac windows.
 
 ```js
 await mcp.callTool("browser", "desktop_execute", {
@@ -354,11 +403,11 @@ desktop automation available while XFCE starts detached.
 ## How it works
 
 ```text
-Managed NixOS guest (Unkernel)                  macOS
+Managed NixOS guest (Unkernel)                  Host
 foot / Chromium -> Wayland -> wlandr --vsock--> wland viewer in Node
-                                                -> per-toplevel RGBA
-                                                -> Virland NSWindow
-                 Wayland input <----- wland <----- AppKit events
+                                                -> surface updates -> browser tabs
+                                                -> per-window RGBA -> macOS NSWindow
+                 Wayland input <----- wland <----- browser / AppKit events
 
 systemd -> Computer Use MCP :8080 <--- vsock <--- 127.0.0.1:18081
 ```
@@ -374,7 +423,8 @@ and 3 GiB of memory. Its DNS forwarder is `10.0.2.3`.
 **Windows.** A guest systemd service starts the wland relay, the graphical
 session, and the MCP-JS gateway. In rootless mode, foot and Chromium connect
 as Wayland clients. Chromium uses the compositor's frame, so its window
-controls come from AppKit. Managed instances run `wlandr --profile session`.
+controls come from the browser shell or AppKit. Managed instances run
+`wlandr --profile session`.
 The relay owns the client connections and sends window state and pixels to
 the Node viewer over vsock. After a restore it replays the scene to the new
 viewer. The Swift host creates one Virland `CompositorWindow` per toplevel,
@@ -399,9 +449,13 @@ that directory at `/data`. The host locks the disk while the guest is running.
 Installing an updated flake reuses the disk when you next start the instance.
 
 **Rendering.** Session mode copies pixels between the guest and the viewer.
+The browser receives a full copy of each subscribed Wayland surface on
+connection, followed by changed rectangles over a binary WebSocket. The page
+stacks one canvas per surface. If a viewer misses an update while its socket
+is full, the next update replaces that surface from the headless viewer's
+current pixels. The Mac path composites full RGBA windows for the AppKit pipe.
 The unmanaged launcher keeps the host-side compositor and reads guest buffers
-through Unkernel's shared-memory API. Both paths copy pixels for RGBA
-composition and the pipe to the macOS host.
+through Unkernel's shared-memory API.
 
 ## Rebuild and reuse the guest
 
@@ -427,4 +481,12 @@ On Linux, pass the path to the Wasm image as the second argument or set
 ```sh
 virland_build=$(nix build .#virland --no-link --print-out-paths)
 scripts/test-unkernel.sh "$virland_build/bin/virland"
+```
+
+To test browser port configuration, the viewer connection and window
+streaming without a full guest image, run the following in the checkout.
+
+```sh
+npm ci --prefix guest/unkernel --ignore-scripts
+node --test scripts/test-web-*.mjs
 ```

@@ -1,9 +1,9 @@
 # Virland
 
 Virland runs a NixOS computer-use guest on Unkernel's WebAssembly runtime.
-Linux hosts (x86-64 and ARM64) run headless. Apple Silicon Macs can also
-show guest Wayland apps in native windows. The full guest includes Chromium,
-a terminal and an MCP server.
+Linux hosts (x86-64 and ARM64) and Apple Silicon Macs can show guest Wayland
+apps in a browser desktop or individual tabs. Macs also support native windows.
+The full guest includes Chromium, a terminal and an MCP server.
 
 ## Install a binary release
 
@@ -63,13 +63,13 @@ wake-up with temporary guest services.
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
 On Linux, choose a published GHCR tag matching your Virland version (replace
-`v0.2.0` below). The Nix package includes the pull tools. From a checkout or binary archive,
+`v0.3.0` below). The Nix package includes the pull tools. From a checkout or binary archive,
 install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
 and have Bash and tar on PATH. Pulling a guest works without a Docker daemon.
 On macOS the Nix package bundles the guest, so you can omit `--image`.
 
 ```sh
-virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.2.0 --headless --idle-timeout 10m
+virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.3.0 --headless --idle-timeout 10m
 virland start work --on-demand
 virland list
 ```
@@ -84,6 +84,21 @@ To make its tools available through [the shared MCP connection](#mcp-over-stdio)
 run `virland start work` or call the host `start` tool. After ten idle minutes
 Virland saves RAM to disk and exits the VM process. A small per-instance
 listener stays on loopback to resume the guest on the next direct request.
+
+## Open a browser desktop
+
+Add `--web-port 18082` to the full guest's `create` command above, or enable
+the viewer on an existing stopped instance.
+
+```sh
+virland update work --rootless --headless --web-port 18082
+virland start work --on-demand
+```
+
+Visit [the desktop](http://127.0.0.1:18082/desktop) and click **Open in new
+tab** in any window's title bar. Both views share the same running app.
+Closing the tab leaves the app open. The loopback port grants control of
+the guest to anyone who can access it.
 
 See the [Unkernel guide](docs/unkernel.md) for lifecycle commands, desktop
 settings, disk snapshots and recovery.
