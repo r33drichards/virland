@@ -5,6 +5,7 @@ export const sleepDirectory = 'hibernate';
 export const linuxHost = process.platform === 'linux';
 export const defaults = {
   mcpPort: 18081,
+  webPort: 0,
   forwards: [],
   cpus: 4,
   memoryMiB: 3072,
@@ -41,6 +42,13 @@ export function mappings(options) {
   return [[options.mcpPort, 8080], ...options.forwards];
 }
 
+// The browser endpoint is served on the host, never forwarded into the VM.
+export function hostPorts(options) {
+  const ports = mappings(options).map(([host]) => host).filter(port => port !== undefined);
+  if (options.webPort) ports.push(options.webPort);
+  return ports;
+}
+
 export function parseOptions(args, base = defaults) {
   const options = { ...base };
   let replaceForwards = true;
@@ -57,6 +65,11 @@ export function parseOptions(args, base = defaults) {
       case '--mcp-port':
         options.mcpPort = tcpPort(args[++i]);
         break;
+      case '--web-port': {
+        const value = args[++i];
+        options.webPort = value === '0' ? 0 : tcpPort(value);
+        break;
+      }
       case '--forward': {
         const pair = /^(\d+):(\d+)$/.exec(args[++i]);
         if (!pair) throw new Error('Use --forward HOST_PORT:GUEST_PORT');
@@ -89,7 +102,10 @@ export function parseOptions(args, base = defaults) {
   }
   if (options.minimal && (options.desktop || !options.headless)) throw new Error('The minimal guest is headless only');
   if (linuxHost && !options.headless) throw new Error('Linux hosts require --headless');
-  const hostPorts = mappings(options).map(([host]) => host);
-  if (new Set(hostPorts).size !== hostPorts.length) throw new Error('Each forwarded host port must be unique');
+  if (options.webPort && (options.minimal || options.desktop)) {
+    throw new Error('--web-port requires a full rootless guest and cannot be used with --minimal or --desktop');
+  }
+  const ports = hostPorts(options);
+  if (new Set(ports).size !== ports.length) throw new Error('Each host port must be unique');
   return options;
 }

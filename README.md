@@ -1,9 +1,9 @@
 # Virland
 
 Virland runs a NixOS computer-use guest on Unkernel's WebAssembly runtime.
-Linux hosts (x86-64 and ARM64) run headless. Apple Silicon Macs can also
-show guest Wayland apps in native windows. The full guest includes Chromium,
-a terminal and an MCP server.
+Linux hosts (x86-64 and ARM64) and Apple Silicon Macs can show guest Wayland
+apps in a browser desktop or individual tabs. Macs also support native windows.
+The full guest includes Chromium, a terminal and an MCP server.
 
 ## Install a binary release
 
@@ -81,6 +81,21 @@ Point your MCP client at the URL from `list`. The first request boots the
 guest. After ten idle minutes Virland saves RAM to disk and exits the VM
 process. A small per-instance listener stays on loopback to resume the guest
 on the next request. `virland start work` wakes it immediately.
+
+## Open a browser desktop
+
+Add `--web-port 18082` to the full guest's `create` command above, or enable
+the viewer on an existing stopped instance.
+
+```sh
+virland update work --rootless --headless --web-port 18082
+virland start work --on-demand
+```
+
+Visit [the desktop](http://127.0.0.1:18082/desktop) and click **Open in new
+tab** in any window's title bar. Both views share the same running app.
+Closing the tab leaves the app open. The loopback port grants control of
+the guest to anyone who can access it.
 
 See the [Unkernel guide](docs/unkernel.md) for lifecycle commands, desktop
 settings, disk snapshots and recovery.

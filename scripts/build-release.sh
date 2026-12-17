@@ -32,6 +32,7 @@ cp guest/unkernel/package{,-lock}.json "$runtime/"
 for file in guest/unkernel/*.mjs; do
     [[ "$file" == */test-* ]] || cp "$file" "$runtime/"
 done
+cp -R guest/unkernel/public "$runtime/"
 npm ci --prefix "$runtime" --omit=dev --ignore-scripts --no-audit --no-fund
 cp "$(scripts/prepare-desktop.sh)" "$runtime/node_modules/.virland-desktop.mjs"
 if [[ "$target" == darwin-arm64 ]]; then

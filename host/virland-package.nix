@@ -49,6 +49,9 @@ buildNpmPackage {
       (runtime + "/image.mjs")
       (runtime + "/options.mjs")
       (runtime + "/registry.mjs")
+      (runtime + "/web-server.mjs")
+      (runtime + "/web-stream.mjs")
+      (runtime + "/public")
       (runtime + "/package.json")
       (runtime + "/package-lock.json")
     ];
@@ -64,7 +67,7 @@ buildNpmPackage {
     runHook preInstall
     runtime="$out/lib/virland"
     mkdir -p "$runtime" "$out/bin"
-    cp -R *.mjs node_modules "$runtime/"
+    cp -R *.mjs node_modules public "$runtime/"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \
       --prefix PATH : ${lib.makeBinPath [ bash crane gnutar ]} \

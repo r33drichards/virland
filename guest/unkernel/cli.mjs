@@ -14,7 +14,7 @@ import { connectControl, controlSocket, messages, sendMessage } from './control.
 import { dataLockFile, diskTools, spawnDetached, withFlock } from './host.mjs';
 import { pullGuestImage } from './registry.mjs';
 import { checkGuestImage } from './image.mjs';
-import { bootImageFile, dataDiskFile, defaults, linuxHost as linux, mappings, parseOptions, sleepDirectory } from './options.mjs';
+import { bootImageFile, dataDiskFile, defaults, hostPorts, linuxHost as linux, parseOptions, sleepDirectory } from './options.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const build = join(repo, 'build/unkernel');
@@ -121,6 +121,14 @@ function mcpUrl(config) {
   return `http://127.0.0.1:${config.mcpPort}/mcp`;
 }
 
+function webUrl(config) {
+  return config.webPort ? `http://127.0.0.1:${config.webPort}/desktop` : null;
+}
+
+function endpoints(config) {
+  return mcpUrl(config) + (config.webPort ? `\nDesktop ${webUrl(config)}` : '');
+}
+
 function hasCheckpoint(name) {
   return existsSync(join(instancePath(name), sleepDirectory));
 }
@@ -136,6 +144,7 @@ async function inspect(config) {
     state: live?.phase ?? (hasCheckpoint(config.name) ? 'hibernated' : 'stopped'),
     listening: Boolean(live && live.phase !== 'stopping'),
     mcp: mcpUrl(config),
+    web: webUrl(config),
     directory: join(stateRoot, instancePath(config.name)),
   };
 }
@@ -155,9 +164,8 @@ async function portAvailable(port) {
 }
 
 async function choosePorts(config) {
-  const ports = new Set((await configs()).filter(other => other.name !== config.name)
-    .flatMap(other => mappings(other).map(([port]) => port)));
-  for (const [port] of mappings(config)) {
+  const ports = new Set((await configs()).filter(other => other.name !== config.name).flatMap(hostPorts));
+  for (const port of hostPorts(config)) {
     if (ports.has(port)) throw new Error(`Host port ${port} is assigned to another instance`);
     ports.add(port);
   }
@@ -295,7 +303,10 @@ async function restoreSnapshot(name, label, input, guestArgs) {
       requireCold(target);
       if (await controlRequest(target, 'status')) throw new Error(`Stop "${target}" before restoring a disk snapshot`);
     }
-    const base = { ...defaults, ...snapshot.config, ...(linux ? { headless: true } : {}), name: target, ...(fork ? { mcpPort: undefined, forwards: [] } : {}) };
+    const base = {
+      ...defaults, ...snapshot.config, ...(linux ? { headless: true } : {}), name: target,
+      ...(fork ? { mcpPort: undefined, webPort: 0, forwards: [] } : {}),
+    };
     const config = await choosePorts(parseOptions(guestArgs, base));
     await prepareDiskTools();
     config.wasmImage = await pinWasmImage(config.wasmImage, config.minimal);
@@ -319,7 +330,7 @@ async function restoreSnapshot(name, label, input, guestArgs) {
         await rm(temporary, { recursive: true, force: true });
       }
     }
-    console.log(`${target} restored from ${name}/${label}. MCP ${mcpUrl(config)}`);
+    console.log(`${target} restored from ${name}/${label}. MCP ${endpoints(config)}`);
     if (replacing) console.log(`Previous state archived at ${temporary}`);
   });
 }
@@ -327,6 +338,7 @@ async function restoreSnapshot(name, label, input, guestArgs) {
 function cliOptions(options) {
   return [
     '--managed', '--mcp-port', String(options.mcpPort),
+    ...(options.webPort ? ['--web-port', String(options.webPort)] : []),
     '--cpus', String(options.cpus), '--memory-mib', String(options.memoryMiB),
     ...(options.minimal ? ['--minimal'] : []),
     ...(options.idleTimeoutMs ? ['--idle-timeout', (options.idleTimeoutMs / 1000) + 's'] : []),
@@ -366,7 +378,7 @@ async function start(name, onDemand) {
     const current = await controlRequest(name, 'status');
     if (current?.phase === 'stopping') throw new Error(`"${name}" is shutting down`);
     if (current) return config;
-    for (const [port] of mappings(config)) {
+    for (const port of hostPorts(config)) {
       if (!await portAvailable(port)) throw new Error(`Host port ${port} is already in use`);
     }
     const restoring = hasCheckpoint(name);
@@ -400,7 +412,7 @@ async function start(name, onDemand) {
   for (;;) {
     const current = await controlRequest(name, 'status');
     if (onDemand && current && current.phase !== 'stopping') {
-      console.log(`${name} is listening at ${mcpUrl(config)}`);
+      console.log(`${name} is listening at ${endpoints(config)}`);
       return;
     }
     if (current?.phase === 'running') break;
@@ -414,7 +426,7 @@ async function start(name, onDemand) {
     }
     await delay(300);
   }
-  console.log(`${name} is running. MCP ${mcpUrl(config)}`);
+  console.log(`${name} is running. MCP ${endpoints(config)}`);
 }
 
 async function stop(name) {
@@ -519,8 +531,10 @@ async function main(argv) {
     const instances = await Promise.all((await configs()).map(inspect));
     if (input.json) console.log(JSON.stringify(instances, null, 2));
     else {
-      console.log('NAME\tSTATE\tMCP');
-      for (const instance of instances) console.log(`${instance.name}\t${instance.state}\t${instance.mcp}`);
+      console.log('NAME\tSTATE\tMCP\tWEB');
+      for (const instance of instances) {
+        console.log(`${instance.name}\t${instance.state}\t${instance.mcp}\t${instance.web ?? '-'}`);
+      }
     }
     return;
   }
@@ -565,7 +579,7 @@ async function main(argv) {
       }
       if (creating && linux && !config.minimal && process.env.VIRLAND_GUEST_IMAGE) config.wasmImage ??= guestImage;
       await saveConfig(config, creating);
-      console.log(`${name} ${creating ? 'created' : 'updated'}. MCP ${mcpUrl(config)}`);
+      console.log(`${name} ${creating ? 'created' : 'updated'}. MCP ${endpoints(config)}`);
     });
     return;
   }

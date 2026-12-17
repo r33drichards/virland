@@ -237,6 +237,17 @@ async function forward(client, port) {
   }
 }
 
+async function listen(server, port) {
+  server.on('connection', socket => {
+    clients.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => clients.delete(socket));
+  });
+  server.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  servers.push(server);
+}
+
 process.once('SIGTERM', stop);
 process.once('SIGINT', stop);
 // AppKit signals Quit by closing stdin, even while no VM is attached.
@@ -246,14 +257,11 @@ try {
     const server = port === options.mcpPort
       ? httpServer(mcp)
       : createServer({ allowHalfOpen: true, pauseOnConnect: true }, socket => forward(socket, port));
-    server.on('connection', socket => {
-      clients.add(socket);
-      socket.on('error', () => {});
-      socket.once('close', () => clients.delete(socket));
-    });
-    server.listen(port, '127.0.0.1');
-    await once(server, 'listening');
-    servers.push(server);
+    await listen(server, port);
+  }
+  if (options.webPort) {
+    const { createWebServer } = await import('./web-server.mjs');
+    await listen(createWebServer({ acquire, wake }), options.webPort);
   }
   closeControl = await listenControl(controlSocket, control);
   if (!onDemand) await wake();

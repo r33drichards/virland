@@ -11,6 +11,7 @@ const window = { ...instance, windowId: string };
 const settings = {
   idleTimeout: { ...string, pattern: '^(0|[0-9]+[smh])$', description: 'Idle duration, e.g. 10m or 0 to disable' },
   mcpPort: { ...integer, maximum: 65535 },
+  webPort: { ...integer, minimum: 0, maximum: 65535, description: 'Serve the rootless desktop on loopback (0 disables)' },
   forward: { type: 'array', minItems: 1, items: { ...string, pattern: '^[0-9]+:[0-9]+$' }, description: 'Repeat HOST:GUEST for each port' },
   clearForwards: { ...flag, description: 'Remove extra port forwards' },
   cpus: integer,
@@ -32,7 +33,7 @@ const operation = (description, positional = {}, options = {}, extra = {}) =>
 
 export const operations = {
   create: operation('Register an instance', instance, { ...images, ...guestFields }),
-  list: operation('List instances and guest MCP endpoints', {}, { json }, { structured: true }),
+  list: operation('List instances, guest MCP endpoints and browser URLs', {}, { json }, { structured: true }),
   inspect: operation('Show settings, state path and live status', instance, {}, { structured: true }),
   update: operation('Update a stopped instance', instance, { ...images, ...settings }),
   start: operation('Boot or resume an instance', instance, { onDemand: { ...flag, description: 'Wait for a connection' } }),

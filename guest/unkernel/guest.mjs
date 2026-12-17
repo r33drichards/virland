@@ -220,6 +220,7 @@ function sendPointerPosition(id) {
 }
 
 function setPointer(id, point, automated = true) {
+  if (automated || pointer?.automated) web?.changed();
   if (pointer?.automated && (pointer.id !== id || !automated) && frames.has(pointer.id)) {
     send({ type: 'pointer-hidden', window: pointer.id });
   }
@@ -268,6 +269,7 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
         close: file => void file.close(),
       },
       onEvent(event) {
+        web?.event(display, event);
         if (event.type === 'open') display.connected = true;
         if (event.type === 'close') display.connected = false;
         if (event.type === 'synced') synced.resolve();
@@ -292,7 +294,10 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
           }, () => {});
         }
       },
-      onWindowsChange() { windowsChanged = true; },
+      onWindowsChange() {
+        windowsChanged = true;
+        web?.changed();
+      },
     });
     displays.set(prefix, display);
     windowsChanged = true;
@@ -379,6 +384,7 @@ async function openDetached(argv) {
 let frameTimer;
 let closeControl;
 let closeDesktopBridge;
+let web, closeWeb;
 let media;
 let saving;
 let saved = false;
@@ -391,6 +397,7 @@ if (managed) {
 }
 try {
   const options = parseOptions(managed ? arguments_.slice(1) : arguments_);
+  if (!managed && options.webPort) throw new Error('Use virland create or update to enable --web-port');
   const { desktop: desktopMode, headless, memoryMiB, cpus } = options;
   minimal = options.minimal;
   showFrames = process.platform === 'darwin' && (!headless || process.env.VIRLAND_WINDOW_HOST === '1');
@@ -437,6 +444,27 @@ try {
   }
   vm.onOutput(bytes => process.stderr.write(bytes));
 
+  if (options.webPort) {
+    const { createWebStream } = await import('./web-stream.mjs');
+    web = createWebStream({
+      name: basename(stateDirectory), displays, findWindow,
+      launch: app => launchInGuest(app === 'chromium'
+        ? ['chromium', '--new-window', 'about:blank']
+        : ['foot', '--title=NixOS Terminal', '--term=xterm-256color']),
+      // Web coordinates use the window geometry. MCP uses the bounding
+      // rectangle of the toplevel and all of its child surfaces.
+      setPointer(id, win, x, y) {
+        const bounds = compositionBounds(findWindow(id).display.desktop, win);
+        setPointer(id, { x: x + win.x - win.originX - bounds.x, y: y + win.y - win.originY - bounds.y }, false);
+      },
+      getPointer(id) {
+        if (pointer?.id !== id || !pointer.automated) return;
+        const { display, window: win } = findWindow(id);
+        const bounds = compositionBounds(display.desktop, win);
+        return { x: pointer.x + win.originX + bounds.x - win.x, y: pointer.y + win.originY + bounds.y - win.y };
+      },
+    });
+  }
   if (!minimal) await startDisplay('', 1023, !headless, desktopMode);
   if (checkpoint?.state.detached) await startDisplay('h', detachedPort, false);
   if (checkpoint?.state.sessions) await restoreSessions(checkpoint.state.sessions);
@@ -514,6 +542,10 @@ try {
     closeControl = await listenRuntime({
       vm, windows: windowList, setAttached, openDetached, defaultUser: minimal ? 'root' : 'computer-use',
     });
+    if (web) {
+      const { listenWebRuntime } = await import('./web-server.mjs');
+      closeWeb = await listenWebRuntime(web.connect);
+    }
     process.on('message', message => {
       if (message.type !== 'hibernate' || saving) return;
       saving = hibernate(vm, () => ({
@@ -546,6 +578,7 @@ try {
   }
 } finally {
   clearInterval(frameTimer);
+  await closeWeb?.();
   closeDesktopBridge?.();
   for (const display of displays.values()) display.desktop.dispose();
   try {

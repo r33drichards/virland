@@ -25,6 +25,19 @@ test('CLI generation preserves aliases, option order and literal guest arguments
   for (const tool of tools) assert.match(parseCommand([tool.name, '--help']).help, new RegExp(tool.name));
 });
 
+test('create, update and restore preserve the browser port, including zero to disable it', () => {
+  for (const command of ['create', 'update', 'restore']) {
+    assert.match(parseCommand([command, '--help']).help, /--web-port/);
+    for (const webPort of [0, 65535]) {
+      const input = { name: 'dev', ...(command === 'restore' ? { label: 'copy' } : {}), webPort };
+      const parsed = parseCommand(commandArgs(command, input));
+      assert.deepEqual(parsed.input, input);
+      assert.deepEqual(parsed.guestArgs, ['--web-port', String(webPort)]);
+    }
+  }
+  assert.throws(() => parseCommand(['create', 'dev', '--web-port', '65536']), /--web-port/);
+});
+
 test('HTTP, MCP and CLI manage the same registry', async t => {
   const root = await mkdtemp(join(tmpdir(), 'virland-api-'));
   const previous = process.env.VIRLAND_STATE_DIR;
@@ -60,4 +73,11 @@ test('HTTP, MCP and CLI manage the same registry', async t => {
   const { stdout } = await promisify(execFile)(process.execPath, [cli, 'list', '--json']);
   assert.deepEqual(JSON.parse(stdout), [inspected.structuredContent.result]);
   assert.deepEqual((await (await post('list', {})).json()).result, JSON.parse(stdout));
+
+  assert.equal((await post('create', { name: 'web', webPort: -1 })).status, 400);
+  assert.equal((await post('create', { name: 'web', webPort: 18910 })).status, 200);
+  const web = await call('inspect', { name: 'web' });
+  assert.equal(web.structuredContent.result.web, 'http://127.0.0.1:18910/desktop');
+  assert.ok(!(await call('update', { name: 'web', webPort: 0 })).isError);
+  assert.equal((await (await post('inspect', { name: 'web' })).json()).result.web, null);
 });
