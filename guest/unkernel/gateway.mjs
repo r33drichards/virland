@@ -36,19 +36,33 @@ async function ready(port, path, signal) {
       method: 'HEAD', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
     });
+    if (response.status === 404) return 'missing';
     return response.ok || (response.status === 405 && response.headers.get('allow')?.includes('POST'));
   } catch {
     return false;
   }
 }
 
-async function guestTargets(instances, active, port, path, signal) {
+async function guestTargets(instances, active, unsupported, port, path, signal) {
+  // A known legacy guest should not be kept awake by a failing probe every
+  // second. Retry when it leaves running state or its endpoint changes.
+  for (const [name, mcpPort] of unsupported) {
+    if (!instances.some(vm => vm.name === name && vm.state === 'running' && vm.mcpPort === mcpPort)) unsupported.delete(name);
+  }
   const targets = await Promise.all(instances.map(async vm => {
     if (vm.state !== 'running' || vm.minimal) return;
     const { name, mcpPort } = vm;
     if (!namePattern.test(name) || !Number.isInteger(mcpPort) || mcpPort < 1 || mcpPort > 65535 ||
         mcpPort === port || vm.mcp !== `http://${loopback}:${mcpPort}/mcp`) return;
-    if (active.get(name) !== mcpPort && !await ready(mcpPort, path, signal)) return;
+    if (unsupported.get(name) === mcpPort) return;
+    if (active.get(name) !== mcpPort) {
+      const status = await ready(mcpPort, path, signal);
+      if (status === 'missing' && path === '/mcp/direct') {
+        unsupported.set(name, mcpPort);
+        console.error(`Guest "${name}" has no direct MCP endpoint; update its guest image to use --tool-mode direct.`);
+      }
+      if (status !== true) return;
+    }
     return [name, mcpPort];
   }));
   return new Map(targets.filter(Boolean));
@@ -193,6 +207,7 @@ export async function serveGateway(executable, cwd, instances, listener, toolMod
   const file = join(directory, 'config.yaml');
   const readiness = join(directory, 'ready.sock');
   const controller = new AbortController();
+  const unsupported = new Map();
   const { signal } = controller;
   const stop = () => controller.abort();
   let stdio, http;
@@ -200,7 +215,7 @@ export async function serveGateway(executable, cwd, instances, listener, toolMod
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
-    let active = await guestTargets(await instances(), new Map(), reservedPort, guestPath, signal);
+    let active = await guestTargets(await instances(), new Map(), unsupported, reservedPort, guestPath, signal);
     await configure(file, config, active, guestPath);
     const env = {
       RUST_LOG: 'warn', ...process.env,
@@ -234,7 +249,7 @@ export async function serveGateway(executable, cwd, instances, listener, toolMod
     }
     while (!signal.aborted) {
       await delay(1000, undefined, { signal });
-      const guests = await guestTargets(await instances(), active, reservedPort, guestPath, signal);
+      const guests = await guestTargets(await instances(), active, unsupported, reservedPort, guestPath, signal);
       if (guests.size === active.size && Array.from(guests).every(([name, p]) => active.get(name) === p)) continue;
       await configure(file, config, guests, guestPath);
       active = guests;

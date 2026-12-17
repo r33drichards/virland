@@ -313,6 +313,7 @@ for (const mode of ['stdio', 'http']) {
     await membership(() => { first.code.phase = 'sleeping'; }, ['other']);
     await membership(() => { first.code.phase = 'running'; }, ['work', 'other']);
     await membership(() => { second.code.phase = 'stopped'; }, ['work']);
+    assert.deepEqual(old.requests, ['HEAD'], 'legacy guests must not be kept awake by repeated probes');
     // The code endpoint remains usable by another client at the same time.
     const codeClient = new Client({ name: 'code-test', version: '1' });
     try {
