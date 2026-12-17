@@ -6,6 +6,9 @@
   makeBinaryWrapper,
   nodejs_24,
   coreutils,
+  bash,
+  crane,
+  gnutar,
   util-linux,
   unkernelHost ? null,
   guestImage ? null,
@@ -43,6 +46,7 @@ buildNpmPackage {
       (runtime + "/host.mjs")
       (runtime + "/image.mjs")
       (runtime + "/options.mjs")
+      (runtime + "/registry.mjs")
       (runtime + "/package.json")
       (runtime + "/package-lock.json")
     ];
@@ -61,6 +65,7 @@ buildNpmPackage {
     cp -R *.mjs node_modules "$runtime/"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \
+      --prefix PATH : ${lib.makeBinPath [ bash crane gnutar ]} \
       --add-flags "$runtime/cli.mjs" ${lib.escapeShellArgs hostArgs}
     runHook postInstall
   '';

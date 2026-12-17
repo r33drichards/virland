@@ -7,7 +7,7 @@ Wayland app in a native window.
 ## Install
 
 Run `nix profile add .#virland` or `nix run .#virland -- list --json`.
-The Linux CLI builds separately from the guest. Use `--wasm-image PATH`
+The Linux CLI builds separately from the guest. Use `--image REF` or `--wasm-image PATH`
 on create or update, or set `VIRLAND_GUEST_IMAGE` before creating an instance.
 The macOS flake bundles the guest. To build the image on either system, run
 `nix build .#unkernelImage` with an `aarch64-linux` builder and use
@@ -23,9 +23,34 @@ uses Unkernel's bundled BusyBox Linux with a writable `/data` disk. It needs
 neither Nix nor an external image. Its reserved MCP port forwards HTTP to
 guest port 8080, where you can run your own server.
 
+## Registry images
+
+New Git tags that are valid container tags publish
+`ghcr.io/r33drichards/virland/computer-use:TAG`. The workflow packages
+`/computer-use.wasm` in a scratch image for `wasi/wasm`. The file must be
+a Virland guest with its embedded EROFS root filesystem. Unkernel runs the
+guest. No container daemon is required to pull or boot it.
+
+The Nix package includes crane, Bash and tar. Install these for `--image`
+when running from a checkout. For private images, authenticate with
+`crane auth login ghcr.io` using a token with package read access. GHCR
+packages default to private. The owner can make the package public after
+the first push to enable anonymous pulls.
+
+Pass a tag or a digest such as `ghcr.io/r33drichards/virland/computer-use@sha256:…`
+to `virland create NAME --image REF` or `virland update NAME --image REF`.
+Use a version matching the CLI. Inspect the instance with `virland inspect NAME`
+to see the pinned `image` and local `wasmImage`. Starts and resumes use that
+file offline. Keep it under the state directory's `images/` while instances
+or snapshots reference it. To refresh a moving tag, stop the guest and run
+update with the tag again. A failed pull leaves the previous settings intact.
+
+Run `node --test scripts/test-registry.mjs` to exercise pulls against a
+temporary local registry with crane.
+
 ## Hibernate and wake on demand
 
-On Linux, add `--wasm-image /path/to/computer-use.wasm` to the create command
+On Linux, add `--image REF` or `--wasm-image PATH` to the create command
 unless you have set `VIRLAND_GUEST_IMAGE`. Use a current image built with the
 pinned Unkernel version, which includes the systemd task parking fix.
 
