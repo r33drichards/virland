@@ -77,7 +77,7 @@ def http_transport(url):
     return exchange
 
 
-async def smoke(exchange, desktop=False, unkernel=True):
+async def smoke(exchange, desktop=False, unkernel=True, mcp_only=False):
     seq = 0
 
     async def send(method, params, request=True):
@@ -128,6 +128,10 @@ try {
 console.log("Computer Use Nix state verified");
 """)
     assert "Computer Use Nix state verified" in storage, storage
+
+    if mcp_only:
+        print("MCP initialization, tool discovery and run_js guest storage round trip passed.")
+        return
 
     browser_code = r"""
 const r = await mcp.callTool("browser","browser_execute",{
@@ -186,6 +190,7 @@ console.log("desktop-id:" + data.id);
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mcp-only", action="store_true", help="stop after guest storage round trip")
     parser.add_argument("--url", help="Streamable HTTP MCP endpoint")
     parser.add_argument("--desktop", action="store_true", help="check the XFCE screenshot and X11 environment")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="stdio MCP command")
@@ -194,10 +199,10 @@ async def main():
         if args.url:
             parser.error("--url and a stdio command are mutually exclusive")
         async with stdio_transport(args.command) as exchange:
-            await smoke(exchange, desktop=True, unkernel=False)
+            await smoke(exchange, desktop=True, unkernel=False, mcp_only=args.mcp_only)
     else:
         url = args.url or "http://127.0.0.1:8080/mcp"
-        await smoke(http_transport(url), desktop=args.desktop or not args.url)
+        await smoke(http_transport(url), desktop=args.desktop or not args.url, mcp_only=args.mcp_only)
 
 
 if __name__ == "__main__":
