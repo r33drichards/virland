@@ -3,6 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/7a0f122f5090cf4c2ade2a13a0e229d4e19ba71f";
+    agentgateway = {
+      url = "github:r33drichards/agentgateway/7efefddd943d01bc74538cc9abf516e813caf4b9";
+      flake = false;
+    };
     computer-use = {
       url = "github:r33drichards/computer-use/bebeebc518461fac4f0fa89186f2c724c02d64dc";
       flake = false;
@@ -26,8 +30,9 @@
           desktopOperations =
             if mac then guest.packages.aarch64-linux.desktopOperations else systemPackages.desktopOperations;
           unkernelHost = pkgs.callPackage ./host/unkernel-app.nix { };
+          agentgateway = pkgs.callPackage ./host/agentgateway.nix { src = inputs.agentgateway; };
           virland = pkgs.callPackage ./host/virland-package.nix (
-            { inherit desktopOperations; }
+            { inherit desktopOperations agentgateway; }
             // nixpkgs.lib.optionalAttrs mac {
               inherit unkernelHost;
               guestImage = systemPackages.unkernelImage;

@@ -9,6 +9,7 @@ case "$target:$(uname -sm)" in
     *) echo "Unsupported or mismatched host and Node: $target" >&2; exit 1 ;;
 esac
 node -e 'if (typeof WebAssembly.Suspending !== "function") throw Error("Node with JSPI required")'
+scripts/prepare-agentgateway.sh
 mkdir -p build/release
 stage=$(mktemp -d "$PWD/build/release.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -20,6 +21,11 @@ cc -Wall -Wextra -Werror -O2 host/launcher.c -o "$prefix/bin/virland"
 for mode in mcp http; do ln -s virland "$prefix/bin/virland-$mode"; done
 node=$(node -p 'process.execPath')
 install -m755 "$node" "$prefix/lib/node"
+install -m755 build/agentgateway/agentgateway "$prefix/lib/agentgateway"
+install -m644 build/agentgateway/LICENSE-agentgateway "$prefix/lib/LICENSE-agentgateway"
+if [[ "$target" == darwin-arm64 ]]; then
+    codesign --force --sign - "$prefix/lib/agentgateway"
+fi
 license=$(dirname "$node")/../LICENSE
 if [[ -f "$license" ]]; then
     cp "$license" "$prefix/lib/LICENSE-node"

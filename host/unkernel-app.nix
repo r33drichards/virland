@@ -7,7 +7,7 @@
 
 stdenv.mkDerivation {
   pname = "virland-unkernel-host";
-  version = "0.1.2";
+  version = "0.2.0";
 
   src = lib.fileset.toSource {
     root = ./Sources;

@@ -13,6 +13,7 @@
   unkernelHost ? null,
   guestImage ? null,
   desktopOperations,
+  agentgateway,
 }:
 
 let
@@ -32,7 +33,7 @@ let
 in
 buildNpmPackage {
   pname = "virland";
-  version = "0.1.2";
+  version = "0.2.0";
 
   src = lib.fileset.toSource {
     root = runtime;
@@ -40,6 +41,8 @@ buildNpmPackage {
       (runtime + "/cli.mjs")
       (runtime + "/idl.mjs")
       (runtime + "/servers.mjs")
+      (runtime + "/gateway.mjs")
+      (runtime + "/resources.mjs")
       (runtime + "/control.mjs")
       (runtime + "/desktop.mjs")
       (runtime + "/hibernate.mjs")
@@ -68,6 +71,7 @@ buildNpmPackage {
     runtime="$out/lib/virland"
     mkdir -p "$runtime" "$out/bin"
     cp -R *.mjs node_modules public "$runtime/"
+    ln -s ${agentgateway}/bin/agentgateway "$out/lib/agentgateway"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \
       --prefix PATH : ${lib.makeBinPath [ bash crane gnutar ]} \

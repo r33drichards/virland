@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { commandArgs, parseCommand, tools } from './idl.mjs';
+import { limits } from './resources.mjs';
 import { serveHttp } from './servers.mjs';
 
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
@@ -22,6 +23,19 @@ test('CLI generation preserves aliases, option order and literal guest arguments
   assert.equal(parseCommand(['exec', 'dev', '-t']).input.tty, true);
   assert.throws(() => parseCommand(['update', 'dev', '--minimal']));
   assert.throws(() => parseCommand(['inspect', 'dev', '--unknown']));
+  assert.deepEqual(parseCommand(['mcp', '--port', '9090', '--transport', 'http']).input, { transport: 'http', port: 9090 });
+  assert.throws(() => parseCommand(['mcp', '--transport', 'unknown']), /--transport/);
+  assert.throws(() => parseCommand(['mcp', '--port', '8788']), /--transport http/);
+  assert.throws(() => parseCommand(['mcp', '--transport', 'http', '--port', '65536']), /--port/);
+  assert.throws(() => parseCommand(['mcp', '--transport', 'http', '--host-only']), /--host-only/);
+  const http = (...args) => parseCommand(['mcp', '--transport', 'http', ...args]).input;
+  assert.equal(http('--bind', '0.0.0.0').bindAddress, '0.0.0.0');
+  assert.equal(http('--bind-address', '::1').bindAddress, '::1');
+  assert.throws(() => http('--bind', 'example.com'), /IPv4 or IPv6/);
+  assert.throws(() => http('--bind', '127.0.0.1:9000'), /IPv4 or IPv6/);
+  assert.throws(() => http('--tls-key', 'key.pem'), /together/);
+  assert.throws(() => http('--tls-cert', 'cert.pem'), /together/);
+  assert.throws(() => parseCommand(['mcp', '--bind', '0.0.0.0']), /--transport http/);
   for (const tool of tools) assert.match(parseCommand([tool.name, '--help']).help, new RegExp(tool.name));
 });
 
@@ -62,12 +76,20 @@ test('HTTP, MCP and CLI manage the same registry', async t => {
   assert.equal((await post('create', { name: 'dev', cpus: 2, minimal: true })).status, 200);
 
   const client = new Client({ name: 'test', version: '1' });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, 'mcp'], env: { VIRLAND_STATE_DIR: root } }));
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, 'mcp', '--host-only'], env: { VIRLAND_STATE_DIR: root } }));
   t.after(() => client.close());
   assert.deepEqual((await client.listTools()).tools, discovery.tools);
   const call = (name, args) => client.callTool({ name, arguments: args });
   assert.equal((await call('inspect', { name: '../dev' })).isError, true);
   assert.equal((await call('inspect', { name: 'missing' })).isError, true);
+  const resources = (await call('host_resources', {})).structuredContent.result;
+  assert.ok(resources.cpu.capacityCores > 0);
+  assert.ok(resources.memory.availableMiB <= resources.memory.capacityMiB);
+  assert.ok(resources.stateDisk.availableMiB <= resources.stateDisk.totalMiB);
+  assert.equal(resources.runningGuests.count, 0);
+  assert.equal((await post('host_resources', { name: 'dev' })).status, 400);
+  const response = await (await post('host_resources', {})).json();
+  assert.equal(response.result.stateDisk.totalMiB, resources.stateDisk.totalMiB);
   const inspected = await call('inspect', { name: 'dev' });
   assert.equal(inspected.structuredContent.result.cpus, 2);
   const { stdout } = await promisify(execFile)(process.execPath, [cli, 'list', '--json']);
@@ -80,4 +102,15 @@ test('HTTP, MCP and CLI manage the same registry', async t => {
   assert.equal(web.structuredContent.result.web, 'http://127.0.0.1:18910/desktop');
   assert.ok(!(await call('update', { name: 'web', webPort: 0 })).isError);
   assert.equal((await (await post('inspect', { name: 'web' })).json()).result.web, null);
+});
+
+test('resource limits respect CPU affinity, fractional quotas and parent memory pressure', () => {
+  assert.deepEqual(limits(4, 100, 80, []), { cores: 4, capacity: 100, available: 80 });
+  assert.deepEqual(limits(4, 100, 80, [
+    { cpu: '50000 100000', max: '60', current: '20' },
+    { cpu: 'max 100000', max: '90', current: '85' },
+  ]), { cores: 0.5, capacity: 60, available: 5 });
+  assert.deepEqual(limits(2, 100, 80, [
+    { cpu: '400000 100000', max: '30', current: '32' },
+  ]), { cores: 2, capacity: 30, available: 0 });
 });

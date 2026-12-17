@@ -39,7 +39,7 @@ async function serveMcp() {
   const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { ListToolsRequestSchema, CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
-  const server = new Server({ name: 'virland', version: '0.1.2' }, { capabilities: { tools: {} } });
+  const server = new Server({ name: 'virland', version: '0.2.0' }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
     const [status, result] = await invoke(params.name, params.arguments ?? {}, signal);
@@ -66,7 +66,7 @@ export async function serveHttp(port, token) {
       return send(401, { error: 'Bearer token required' });
     }
     if (req.method === 'GET' && req.url === '/v1') return send(200, { tools });
-    const match = /^\/v1\/([a-z]+)$/.exec(req.url);
+    const match = /^\/v1\/([a-z_]+)$/.exec(req.url);
     if (!match || !validators.has(match[1])) return send(404, { error: 'Unknown operation' });
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');

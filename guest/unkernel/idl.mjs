@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 // JSON Schema fields plus bindings for the command line. Object order defines
 // positional argument order. CLI-only fields never enter the server schemas.
 const string = { type: 'string', minLength: 1, pattern: '^[^\\x00]+$' };
@@ -32,7 +34,8 @@ const operation = (description, positional = {}, options = {}, extra = {}) =>
   ({ description, positional, options, ...extra });
 
 export const operations = {
-  create: operation('Register an instance', instance, { ...images, ...guestFields }),
+  create: operation('Check host_resources first, then register an instance', instance, { ...images, ...guestFields }),
+  host_resources: operation('Check host CPU, memory, state disk and running guest allocations before provisioning', {}, {}, { structured: true }),
   list: operation('List instances, guest MCP endpoints and browser URLs', {}, { json }, { structured: true }),
   inspect: operation('Show settings, state path and live status', instance, {}, { structured: true }),
   update: operation('Update a stopped instance', instance, { ...images, ...settings }),
@@ -49,7 +52,14 @@ export const operations = {
   windows: operation('List guest windows', instance, { json }, { structured: true }),
   attach: operation('Show a guest window on the Mac', window, {}, { alias: 'connect' }),
   detach: operation('Hide a guest window and keep its app running', window),
-  mcp: operation('Serve host management tools over stdio', {}, {}, { local: true }),
+  mcp: operation('Serve host and running guest tools over stdio or Streamable HTTP', {}, {
+    transport: { ...string, description: 'stdio (default) or http (requires VIRLAND_MCP_TOKEN)' },
+    bindAddress: { ...string, short: '--bind', description: 'HTTP listener IPv4 or IPv6 address (default 127.0.0.1)' },
+    port: { ...integer, maximum: 65535, description: 'HTTP listener port (default 8788)' },
+    tlsCert: { ...string, description: 'PEM certificate chain for HTTPS' },
+    tlsKey: { ...string, description: 'PEM private key for HTTPS' },
+    hostOnly: { ...flag, description: 'Serve only the host tools over stdio without Agentgateway' },
+  }, { local: true }),
   http: operation('Serve the local HTTP API (requires VIRLAND_HTTP_TOKEN)', {},
     { port: { ...integer, maximum: 65535, description: 'Loopback port (default 8787)' } }, { local: true }),
 };
@@ -69,7 +79,7 @@ export function usage(command) {
     if (op.alias) lines.push('  ' + op.alias.padEnd(44) + 'Alias for ' + key);
     if (command) for (const [name, field] of Object.entries(op.options)) {
       const option = (field.short ? field.short + ', ' : '') + optionName(name);
-      lines.push('    ' + (option + (field.type === 'boolean' ? '' : ' VALUE')).padEnd(24) + (field.description ?? ''));
+      lines.push('    ' + (option + (field.type === 'boolean' ? '' : ' VALUE')).padEnd(23) + ' ' + (field.description ?? ''));
     }
   }
   if (!command) lines.push('Run virland COMMAND --help for options.');
@@ -118,6 +128,19 @@ export function parseCommand([command, ...args]) {
         input[key] = Number(value);
       } else input[key] = value;
     }
+  }
+  if (command === 'mcp') {
+    const transport = input.transport ?? 'stdio';
+    if (!['stdio', 'http'].includes(transport)) throw new Error('Use --transport stdio or --transport http');
+    if (transport !== 'http') {
+      const option = ['port', 'bindAddress', 'tlsCert', 'tlsKey'].find(key => key in input);
+      if (option) throw new Error(optionName(option) + ' requires --transport http');
+    }
+    if (input.bindAddress && (!isIP(input.bindAddress) || input.bindAddress.includes('%'))) {
+      throw new Error('Use an IPv4 or IPv6 address for --bind');
+    }
+    if (Boolean(input.tlsCert) !== Boolean(input.tlsKey)) throw new Error('Pass --tls-cert and --tls-key together');
+    if (input.hostOnly && transport !== 'stdio') throw new Error('--host-only requires stdio');
   }
   if (op.argv) {
     if (!input.tty && !args[0]) throw new Error('Pass a guest command');

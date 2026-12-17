@@ -9,8 +9,10 @@ The full guest includes Chromium, a terminal and an MCP server.
 
 Download the archive for your host and `SHA256SUMS` from
 [GitHub Releases](https://github.com/r33drichards/virland/releases).
-Each archive contains the CLI, host MCP server, HTTP server, Node runtime,
-dependencies and minimal Linux guest. Keep the extracted directory together.
+Each archive built from this revision contains the CLI, MCP and HTTP servers,
+the pinned [Agentgateway fork](https://github.com/r33drichards/agentgateway/tree/7efefddd943d01bc74538cc9abf516e813caf4b9),
+Node runtime, dependencies and minimal Linux guest. Keep the extracted
+directory together.
 
 | Host | Archive |
 | --- | --- |
@@ -61,13 +63,13 @@ wake-up with temporary guest services.
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
 On Linux, choose a published GHCR tag matching your Virland version (replace
-`v0.1.2` below). The Nix package includes the pull tools. From a checkout or binary archive,
+`v0.2.0` below). The Nix package includes the pull tools. From a checkout or binary archive,
 install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
 and have Bash and tar on PATH. Pulling a guest works without a Docker daemon.
 On macOS the Nix package bundles the guest, so you can omit `--image`.
 
 ```sh
-virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.1.2 --headless --idle-timeout 10m
+virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.2.0 --headless --idle-timeout 10m
 virland start work --on-demand
 virland list
 ```
@@ -77,10 +79,11 @@ Virland pins the resolved digest and caches the guest locally. Use
 For a local build, use `--wasm-image /path/to/computer-use.wasm` instead.
 Building with `nix build .#unkernelImage` requires an `aarch64-linux` builder.
 
-Point your MCP client at the URL from `list`. The first request boots the
-guest. After ten idle minutes Virland saves RAM to disk and exits the VM
-process. A small per-instance listener stays on loopback to resume the guest
-on the next request. `virland start work` wakes it immediately.
+With `--on-demand`, the first request to the URL from `list` boots the guest.
+To make its tools available through [the shared MCP connection](#mcp-over-stdio),
+run `virland start work` or call the host `start` tool. After ten idle minutes
+Virland saves RAM to disk and exits the VM process. A small per-instance
+listener stays on loopback to resume the guest on the next direct request.
 
 ## Open a browser desktop
 
@@ -102,20 +105,51 @@ settings, disk snapshots and recovery.
 
 ## Manage Virland from MCP or HTTP
 
-The host API manages the same instances as the CLI. The MCP URL shown by
-`virland list` belongs to the guest and serves computer-use tools. Both host
-servers work with minimal guests too.
+Run `virland mcp` for one connection to the host and all running MCP-enabled
+guests. Choose [stdio](#mcp-over-stdio) (default) or
+[Streamable HTTP](#mcp-over-streamable-http) with bearer authentication.
+The separate REST API serves host operations. All three interfaces can
+manage minimal guests, which have no built-in MCP server.
 
-From a checkout or binary archive, run `npm ci --prefix guest/unkernel --ignore-scripts`
-before starting either server. The Nix package includes the dependencies.
+Binary archives built from this revision and the Nix package include the
+gateway and Node dependencies. From a checkout, prepare them once with
+Node.js, npm, Git, rustup, a C/C++ toolchain, CMake and Perl.
+
+```sh
+npm ci --prefix guest/unkernel --ignore-scripts
+scripts/prepare-agentgateway.sh
+```
+
+The script builds the fork revision pinned in `flake.lock`. To use an existing
+build of that fork, set `VIRLAND_AGENTGATEWAY` to its executable path.
+`virland mcp --host-only` and `virland http` work without the gateway.
+
 Set `VIRLAND_STATE_DIR` consistently if you override the default registry.
 Only grant access to trusted clients. They can run commands inside guests,
 select host image paths, restore disks and archive instances.
 
+### Check capacity before provisioning
+
+Call `host_resources` over stdio or `virland.host_host_resources` over
+Streamable HTTP with `{}`. You can also run `virland host_resources` or
+send `POST /v1/host_resources` with `{}`. The snapshot reports CPU capacity
+and sampled usage in cores, memory and state filesystem space in MiB, and
+configured totals for running guests in this registry. Check it before
+creating or starting guests. Leave room for the host, disk growth and sleeping
+guests that may wake. These figures are advisory and reserve no capacity.
+
+CPU usage covers about 250 ms. Check `usageScope` for cgroup or system usage.
+Capacity reflects available parallelism and visible Linux cgroup v2 quotas.
+Memory headroom uses Linux MemAvailable or OS free memory, capped by visible
+cgroup v2 limits minus current charges. Used memory is capacity minus headroom,
+so charged cache can count as used. Guest allocations can overlap measured
+usage. Avoid subtracting them again from available memory. Disk availability
+excludes reserved blocks. Images on other filesystems need separate checks.
+
 ### MCP over stdio
 
-Configure the client to launch `virland mcp`. Use an absolute path to
-`scripts/virland` for a checkout. For example, with an installed CLI:
+Configure a single MCP server. Use an absolute path to `scripts/virland` for
+a checkout or the following configuration for an installed CLI.
 
 ```json
 {
@@ -124,6 +158,87 @@ Configure the client to launch `virland mcp`. Use an absolute path to
   }
 }
 ```
+
+1. Call `host_resources` and `list` to check capacity and existing instances.
+2. Use `create` for a new instance and `start` with `{"name":"work"}` to boot
+   or resume it. Allow up to five minutes per request for an image download
+   or cold boot in the client's timeout settings.
+3. Refresh `tools/list` on `notifications/tools/list_changed`. Once the guest
+   MCP server is ready, tools such as `work_run_js` appear alongside the host
+   tools. Clients that ignore notifications can request the list again on
+   the same connection. Guest tools disappear on stop or hibernation.
+
+Discovery checks the registry every second and skips sleeping and on-demand
+guests until they are running. The URLs from `list` still work for direct
+guest access. Wait for a stopped guest's tools to disappear before reusing
+its name. Closing stdio shuts down the private local gateway and leaves the
+VMs running.
+
+For MCP-JS tasks, negotiate protocol `2025-11-25` with
+`"capabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}`.
+Pass the returned `taskId` unchanged to `tasks/get` or `tasks/cancel` on the
+same connection. The gateway uses the guest prefix to route task requests.
+
+### MCP over Streamable HTTP
+
+Generate a random token once and give the same value to Virland and your
+MCP client through their environments. For example, in a local shell with
+OpenSSL installed, start the server in the background and launch your
+client from that shell.
+
+```sh
+export VIRLAND_MCP_TOKEN="$(openssl rand -hex 32)"
+virland mcp --transport http --port 8788 &
+mcp_pid=$!
+```
+
+The bundled Agentgateway listens on `http://127.0.0.1:8788/mcp` by default.
+The server requires `VIRLAND_MCP_TOKEN` at startup. Send
+`Authorization: Bearer <token>` on every POST, GET event stream and DELETE.
+For Codex, use the following entry in `config.toml`.
+
+```toml
+[mcp_servers.virland]
+url = "http://127.0.0.1:8788/mcp"
+bearer_token_env_var = "VIRLAND_MCP_TOKEN"
+tool_timeout_sec = 300
+```
+
+HTTP exposes Agentgateway's `virland.host_` prefix on host tools. Call
+`virland.host_list`, `virland.host_create` and `virland.host_start` to manage
+instances. Guest tools such as `work_run_js` keep their names. Use the same
+tool-list refresh and MCP-JS task negotiation described above. The session
+ID stays valid across guest changes. A server restart requires a new session.
+
+The token grants all host and guest tools to its holder. Keep tokens out of
+URLs and logs. To rotate, stop the server with `kill "$mcp_pid"`, change the
+token in both environments and restart the server. `VIRLAND_HTTP_TOKEN`
+applies only to the REST API.
+
+#### Remote MCP access
+
+Use `--bind` (also `--bind-address`) to listen on a specific IPv4 or IPv6
+address assigned to the Virland host. For direct HTTPS, provide a PEM
+certificate chain and private key. For example, if `virland.example.com`
+resolves to the host's `192.168.1.50` and the certificate covers that name,
+run the following with `VIRLAND_MCP_TOKEN` set.
+
+```sh
+virland mcp --transport http --bind 192.168.1.50 --port 8788 \
+  --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem
+```
+
+On the client, set the same token and change the URL in the Codex entry to
+`https://virland.example.com:8788/mcp`. The client must trust the certificate
+issuer. Restrict the port to trusted clients in the host firewall. Only the
+shared MCP listener changes address. Guest endpoints stay on loopback.
+
+Use `0.0.0.0` or `::` to listen on all interfaces of the selected address
+family. Connect to a reachable hostname or IP, with brackets around IPv6
+addresses in URLs. Without TLS, HTTP sends the token and tool data in cleartext.
+Use plain HTTP only over loopback or an encrypted private network. Native MCP
+clients can omit `Origin`. Remote listeners reject browser origins other than
+the exact configured IP origin, and wildcard listeners reject all origins.
 
 ### Local HTTP
 
@@ -148,7 +263,7 @@ kill "$server_pid"
 unset VIRLAND_HTTP_TOKEN
 ```
 
-`list`, `inspect`, `snapshots` and `windows` return a JSON `result`.
+`host_resources`, `list`, `inspect`, `snapshots` and `windows` return a JSON `result`.
 Other operations return `stdout`, `stderr` and `code`. Failures include
 `error` and set MCP `isError` or a non-2xx HTTP status. HTTP bodies are
 limited to 64 KiB. Each server call buffers up to 8 MiB per output stream.
@@ -164,20 +279,22 @@ at runtime. Use `scripts/virland create --help` to see the generated options.
 To add an operation, declare it in `operations` and implement its behavior
 in [cli.mjs](guest/unkernel/cli.mjs). Each server call runs the same command
 in an isolated child process. Mark CLI-only commands or options with
-`local: true`. Run `node --test guest/unkernel/test-interfaces.mjs scripts/test-hibernate.mjs`
-to check interface parity and the guest lifecycle.
+`local: true`. Run `node --test guest/unkernel/test-interfaces.mjs scripts/test-hibernate.mjs scripts/test-gateway.mjs`
+to check interface parity, the guest lifecycle and gateway discovery.
 
 ## Build and publish binaries
 
 Branches under `release/` run the three builds and tests without publishing.
 Pushing any Git tag triggers [the release workflow](.github/workflows/release-binaries.yml).
-Native runners build and unpack each archive, exercise all three executables,
-and run the guest lifecycle test. Once all targets pass, the workflow creates
-or updates the GitHub Release for that tag with the archives and SHA-256
-checksums. Rerunning a tag replaces matching release assets.
+Native runners build and unpack each archive, exercise all three commands,
+and test guest discovery, task routing and the guest lifecycle. Once all
+targets pass, the workflow creates or updates the GitHub Release for that
+tag with the archives and SHA-256 checksums. Rerunning a tag replaces
+matching release assets.
 
-To reproduce a build locally, install Node.js 24.22.3 with npm, a C compiler,
-curl, patch and tar. On macOS install the Xcode command-line tools for Swift.
+To reproduce a build locally, install Node.js 24.22.3 with npm, Git, rustup,
+a C/C++ toolchain, CMake, Perl, OpenSSL, curl, patch and tar. The build script prepares
+Agentgateway. On macOS install the Xcode command-line tools for Swift.
 Run these commands from the repository root:
 
 ```sh
