@@ -533,7 +533,13 @@ async function main(argv) {
     const executable = process.env.VIRLAND_AGENTGATEWAY || (installed
       ? fileURLToPath(new URL('../agentgateway', import.meta.url))
       : join(repo, 'build/agentgateway/agentgateway'));
-    const listener = input.transport === 'http' ? { port: input.port ?? 8788, token: mcpToken } : undefined;
+    const listener = input.transport === 'http' ? {
+      bindAddress: input.bindAddress, port: input.port ?? 8788, token: mcpToken,
+      tls: input.tlsCert ? {
+        cert: resolve(invocationDirectory, input.tlsCert),
+        key: resolve(invocationDirectory, input.tlsKey),
+      } : undefined,
+    } : undefined;
     return serveGateway(resolve(invocationDirectory, executable), invocationDirectory,
       () => configs({ live: true, skipUnavailable: true }), listener);
   }

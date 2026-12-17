@@ -63,13 +63,13 @@ wake-up with temporary guest services.
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
 On Linux, choose a published GHCR tag matching your Virland version (replace
-`v0.1.2` below). The Nix package includes the pull tools. From a checkout or binary archive,
+`v0.2.0` below). The Nix package includes the pull tools. From a checkout or binary archive,
 install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
 and have Bash and tar on PATH. Pulling a guest works without a Docker daemon.
 On macOS the Nix package bundles the guest, so you can omit `--image`.
 
 ```sh
-virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.1.2 --headless --idle-timeout 10m
+virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.2.0 --headless --idle-timeout 10m
 virland start work --on-demand
 virland list
 ```
@@ -195,12 +195,35 @@ instances. Guest tools such as `work_run_js` keep their names. Use the same
 tool-list refresh and MCP-JS task negotiation described above. The session
 ID stays valid across guest changes. A server restart requires a new session.
 
-The token grants all host and guest tools to its holder. Keep the listener
-on loopback. For remote use, forward it over SSH with
-`ssh -N -L 127.0.0.1:8788:127.0.0.1:8788 user@virland-host` and configure
-the same token on the client. Keep tokens out of URLs and logs. To rotate,
-stop the server with `kill "$mcp_pid"`, change the token in both environments
-and restart the server. `VIRLAND_HTTP_TOKEN` applies only to the REST API.
+The token grants all host and guest tools to its holder. Keep tokens out of
+URLs and logs. To rotate, stop the server with `kill "$mcp_pid"`, change the
+token in both environments and restart the server. `VIRLAND_HTTP_TOKEN`
+applies only to the REST API.
+
+#### Remote MCP access
+
+Use `--bind` (also `--bind-address`) to listen on a specific IPv4 or IPv6
+address assigned to the Virland host. For direct HTTPS, provide a PEM
+certificate chain and private key. For example, if `virland.example.com`
+resolves to the host's `192.168.1.50` and the certificate covers that name,
+run the following with `VIRLAND_MCP_TOKEN` set.
+
+```sh
+virland mcp --transport http --bind 192.168.1.50 --port 8788 \
+  --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem
+```
+
+On the client, set the same token and change the URL in the Codex entry to
+`https://virland.example.com:8788/mcp`. The client must trust the certificate
+issuer. Restrict the port to trusted clients in the host firewall. Only the
+shared MCP listener changes address. Guest endpoints stay on loopback.
+
+Use `0.0.0.0` or `::` to listen on all interfaces of the selected address
+family. Connect to a reachable hostname or IP, with brackets around IPv6
+addresses in URLs. Without TLS, HTTP sends the token and tool data in cleartext.
+Use plain HTTP only over loopback or an encrypted private network. Native MCP
+clients can omit `Origin`. Remote listeners reject browser origins other than
+the exact configured IP origin, and wildcard listeners reject all origins.
 
 ### Local HTTP
 
@@ -255,7 +278,7 @@ tag with the archives and SHA-256 checksums. Rerunning a tag replaces
 matching release assets.
 
 To reproduce a build locally, install Node.js 24.22.3 with npm, Git, rustup,
-a C/C++ toolchain, CMake, Perl, curl, patch and tar. The build script prepares
+a C/C++ toolchain, CMake, Perl, OpenSSL, curl, patch and tar. The build script prepares
 Agentgateway. On macOS install the Xcode command-line tools for Swift.
 Run these commands from the repository root:
 

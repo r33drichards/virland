@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -34,15 +35,19 @@ test('MCP HTTP requires its own bearer token', async t => {
   }
 });
 
-async function startHttp(t, env) {
+async function startHttp(t, env, { bind, cert, key } = {}) {
+  const address = bind ?? '127.0.0.1';
   const probe = createServer();
-  probe.listen(0, '127.0.0.1');
+  probe.listen(0, address);
   await once(probe, 'listening');
   const { port } = probe.address();
   await new Promise(resolve => probe.close(resolve));
-  const url = new URL(`http://127.0.0.1:${port}/mcp`);
+  const url = new URL(`${cert ? 'https' : 'http'}://${address}:${port}/mcp`);
   const token = randomBytes(32).toString('base64url');
-  const server = spawn(cli, ['mcp', '--transport', 'http', '--port', String(port)], {
+  const args = ['mcp', '--transport', 'http', '--port', String(port)];
+  if (bind) args.push('--bind', bind);
+  if (cert) args.push('--tls-cert', cert, '--tls-key', key);
+  const server = spawn(cli, args, {
     env: { ...env, VIRLAND_MCP_TOKEN: token }, stdio: ['ignore', 'ignore', 'pipe'],
   });
   const exited = once(server, 'exit');
@@ -57,7 +62,9 @@ async function startHttp(t, env) {
   for (let i = 0; i < 200 && !log.includes(`listening at ${url}`) && server.exitCode === null; i++) await delay(100);
   assert.ok(log.includes(`listening at ${url}`), 'MCP HTTP listener failed to start');
   const authorization = 'Bearer ' + token;
-  const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers: { authorization } } });
+  const transport = new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: { authorization, origin: url.origin } },
+  });
   async function checkAuth() {
     const session = transport.sessionId ? { 'mcp-session-id': transport.sessionId } : {};
     for (const [method, extra, status] of [
@@ -78,14 +85,60 @@ async function startHttp(t, env) {
     const config = await readFile(join(env.TMPDIR, dir, 'config.yaml'), 'utf8');
     assert.ok(!config.includes(token));
   }
-  return { transport, checkAuth, stop };
+  return { transport, checkAuth, stop, url, authorization };
 }
+
+test('HTTPS authenticates clients on the selected interface and checks Origin', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'vg-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Linux routes 127/8 to loopback. Use an alternate address to exercise
+  // the remote host policy without exposing a test server to the network.
+  const bind = process.platform === 'linux' ? '127.0.0.2' : '127.0.0.1';
+  const cert = join(root, 'test.pem');
+  const key = join(root, 'test.key');
+  const config = join(root, 'openssl.cnf');
+  await writeFile(config, `[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = extensions
+[dn]
+CN = virland-test
+[extensions]
+subjectAltName = IP:${bind}
+`);
+  await execute('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-config', config, '-keyout', key, '-out', cert]);
+  const env = { ...process.env, VIRLAND_STATE_DIR: root, TMPDIR: root };
+  const { url, authorization, stop } = await startHttp(t, env, { bind, cert, key });
+  const ca = await readFile(cert);
+  async function initialize(headers) {
+    const req = httpsRequest(url, {
+      method: 'POST', ca, signal: AbortSignal.timeout(5000),
+      headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json', ...headers },
+    });
+    req.end(JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1' }, capabilities: {} },
+    }));
+    const [response] = await once(req, 'response');
+    response.resume();
+    return response;
+  }
+  assert.equal((await initialize({})).statusCode, 401);
+  assert.equal((await initialize({ authorization, origin: 'https://other.example' })).statusCode, 403);
+  const accepted = await initialize({ authorization, origin: url.origin });
+  assert.equal(accepted.statusCode, 200);
+  assert.ok(accepted.headers['mcp-session-id']);
+  await stop();
+});
 
 async function guest(t, root, name, minimal = false) {
   const state = { phase: 'waiting', ready: false, requests: [], tasks: true };
   const server = createServer(async (req, res) => {
     state.requests.push(req.method);
     assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers.origin, undefined);
+    assert.equal(req.headers.host, `127.0.0.1:${server.address().port}`);
     if (!state.ready) return res.writeHead(503).end();
     if (req.method !== 'POST') return res.writeHead(405, { Allow: 'POST' }).end();
     let body = '';

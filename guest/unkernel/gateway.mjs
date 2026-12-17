@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { access, constants, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
-import { createServer } from 'node:net';
+import { createServer, isIPv6 } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -19,9 +19,9 @@ const hostTools = new Set(tools.map(tool => tool.name));
 const loopback = '127.0.0.1';
 const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 
-async function localPort(requested = 0) {
+async function probePort(bindAddress, requested = 0) {
   const probe = createServer();
-  probe.listen(requested, loopback);
+  probe.listen(requested, bindAddress);
   await once(probe, 'listening');
   const { port } = probe.address();
   await new Promise(resolve => probe.close(resolve));
@@ -54,8 +54,14 @@ async function guestTargets(instances, active, port, signal) {
   return new Map(targets.filter(Boolean));
 }
 
-function configuration(port, token) {
+function configuration(bindAddress, port, token, tls, url) {
   const keyHash = 'sha256:' + createHash('sha256').update(token).digest('hex');
+  // Agentgateway's localhost check also restricts the HTTP Host header.
+  // For other interfaces accept native clients or the explicit listener origin.
+  const local = url.hostname === loopback || url.hostname === '[::1]';
+  const wildcard = url.hostname === '0.0.0.0' || url.hostname === '[::]';
+  const origin = '!has(request.headers.origin)' +
+    (wildcard ? '' : ` || request.headers.origin == ${JSON.stringify(url.origin)}`);
   return {
     config: {
       session: { key: randomBytes(32).toString('hex') },
@@ -63,7 +69,7 @@ function configuration(port, token) {
     },
     gateways: {
       local: {
-        bindAddress: loopback, port,
+        bindAddress, port, tls,
         // Route authentication can reject a request before route response filters run.
         transformations: {
           response: { set: { 'www-authenticate': `response.code == 401 ? 'Bearer realm="virland"' : null` } },
@@ -73,12 +79,13 @@ function configuration(port, token) {
     mcp: {
       gateways: ['local'],
       prefixMode: 'always',
-      dnsRebindingProtection: true,
+      dnsRebindingProtection: local,
       // A VM may close its event stream before it leaves the registry.
       failureMode: 'failOpen',
       policies: {
         timeout: { requestTimeout: '5m', backendRequestTimeout: '5m' },
         apiKey: { mode: 'strict', keys: [{ keyHash }] },
+        authorization: local ? undefined : { rules: [{ allow: origin }] },
         requestHeaderModifier: { remove: ['authorization'] },
       },
       targets: [],
@@ -89,7 +96,15 @@ function configuration(port, token) {
 async function configure(file, config, guests) {
   config.mcp.targets = [
     { name: host, stdio: { cmd: process.execPath, args: [cli, 'mcp', '--host-only'] } },
-    ...Array.from(guests, ([name, port]) => ({ name, mcp: { host: loopback, port, path: '/mcp' } })),
+    ...Array.from(guests, ([name, port]) => ({
+      name, mcp: { host: loopback, port, path: '/mcp' },
+      // The listener validates Origin. MCP-JS expects its own loopback Host.
+      policies: {
+        transformations: {
+          request: { set: { ':authority': `'${loopback}:${port}'` }, remove: ['origin'] },
+        },
+      },
+    })),
   ];
   // Agentgateway expands environment variables before parsing the file.
   const contents = JSON.stringify(config).replaceAll('$', '\\u0024');
@@ -164,10 +179,15 @@ export async function serveGateway(executable, cwd, instances, listener) {
   } catch {
     throw new Error('Agentgateway is missing. Run scripts/prepare-agentgateway.sh in a checkout, or use mcp --host-only.');
   }
-  const port = await localPort(listener?.port);
-  const url = new URL(`http://${loopback}:${port}/mcp`);
+  const { bindAddress = loopback, tls } = listener ?? {};
+  if (tls) await Promise.all([access(tls.cert, constants.R_OK), access(tls.key, constants.R_OK)]);
+  const port = await probePort(bindAddress, listener?.port);
+  const address = isIPv6(bindAddress) ? `[${bindAddress}]` : bindAddress;
+  const url = new URL(`${tls ? 'https' : 'http'}://${address}:${port}/mcp`);
   const token = listener?.token ?? randomBytes(32).toString('hex');
-  const config = configuration(port, token);
+  const config = configuration(bindAddress, port, token, tls, url);
+  // Guest MCP servers always listen on IPv4 loopback, even for remote clients.
+  const reservedPort = bindAddress === loopback || bindAddress === '0.0.0.0' ? port : undefined;
   const directory = await mkdtemp(join(tmpdir(), 'virland-mcp-'));
   const file = join(directory, 'config.yaml');
   const readiness = join(directory, 'ready.sock');
@@ -179,7 +199,7 @@ export async function serveGateway(executable, cwd, instances, listener) {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
-    let active = await guestTargets(await instances(), new Map(), port, signal);
+    let active = await guestTargets(await instances(), new Map(), reservedPort, signal);
     await configure(file, config, active);
     const env = {
       RUST_LOG: 'warn', ...process.env,
@@ -197,6 +217,9 @@ export async function serveGateway(executable, cwd, instances, listener) {
     await waitForGateway(readiness, signal);
     if (listener) {
       // Agentgateway owns HTTP sessions, including GET event streams and DELETE.
+      if (!tls && !bindAddress.startsWith('127.') && url.hostname !== '[::1]') {
+        console.error('Warning: HTTP sends bearer tokens in cleartext. Use --tls-cert and --tls-key or an encrypted private network.');
+      }
       console.error(`Virland MCP listening at ${url}`);
     } else {
       stdio = new StdioServerTransport();
@@ -210,7 +233,7 @@ export async function serveGateway(executable, cwd, instances, listener) {
     }
     while (!signal.aborted) {
       await delay(1000, undefined, { signal });
-      const guests = await guestTargets(await instances(), active, port, signal);
+      const guests = await guestTargets(await instances(), active, reservedPort, signal);
       if (guests.size === active.size && Array.from(guests).every(([name, p]) => active.get(name) === p)) continue;
       await configure(file, config, guests);
       active = guests;

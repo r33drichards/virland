@@ -28,6 +28,14 @@ test('CLI generation preserves aliases, option order and literal guest arguments
   assert.throws(() => parseCommand(['mcp', '--port', '8788']), /--transport http/);
   assert.throws(() => parseCommand(['mcp', '--transport', 'http', '--port', '65536']), /--port/);
   assert.throws(() => parseCommand(['mcp', '--transport', 'http', '--host-only']), /--host-only/);
+  const http = (...args) => parseCommand(['mcp', '--transport', 'http', ...args]).input;
+  assert.equal(http('--bind', '0.0.0.0').bindAddress, '0.0.0.0');
+  assert.equal(http('--bind-address', '::1').bindAddress, '::1');
+  assert.throws(() => http('--bind', 'example.com'), /IPv4 or IPv6/);
+  assert.throws(() => http('--bind', '127.0.0.1:9000'), /IPv4 or IPv6/);
+  assert.throws(() => http('--tls-key', 'key.pem'), /together/);
+  assert.throws(() => http('--tls-cert', 'cert.pem'), /together/);
+  assert.throws(() => parseCommand(['mcp', '--bind', '0.0.0.0']), /--transport http/);
   for (const tool of tools) assert.match(parseCommand([tool.name, '--help']).help, new RegExp(tool.name));
 });
 
