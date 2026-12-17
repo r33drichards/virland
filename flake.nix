@@ -40,7 +40,7 @@
           );
         in
         systemPackages
-        // { inherit virland desktopOperations; default = virland; }
+        // { inherit virland desktopOperations agentgateway; default = virland; }
         // nixpkgs.lib.optionalAttrs mac { inherit unkernelHost; }
       ) guest.packages;
     in

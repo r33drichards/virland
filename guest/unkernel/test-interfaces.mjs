@@ -24,6 +24,11 @@ test('CLI generation preserves aliases, option order and literal guest arguments
   assert.throws(() => parseCommand(['update', 'dev', '--minimal']));
   assert.throws(() => parseCommand(['inspect', 'dev', '--unknown']));
   assert.deepEqual(parseCommand(['mcp', '--port', '9090', '--transport', 'http']).input, { transport: 'http', port: 9090 });
+  assert.equal(parseCommand(['mcp', '--tool-mode', 'direct']).input.toolMode, 'direct');
+  assert.equal(parseCommand(['mcp', '--transport', 'http', '--tool-mode', 'direct']).input.toolMode, 'direct');
+  assert.equal(parseCommand(['mcp', '--tool-mode', 'code']).input.toolMode, 'code');
+  assert.throws(() => parseCommand(['mcp', '--tool-mode', 'other']), /--tool-mode/);
+  assert.throws(() => parseCommand(['mcp', '--host-only', '--tool-mode', 'direct']), /--host-only/);
   assert.throws(() => parseCommand(['mcp', '--transport', 'unknown']), /--transport/);
   assert.throws(() => parseCommand(['mcp', '--port', '8788']), /--transport http/);
   assert.throws(() => parseCommand(['mcp', '--transport', 'http', '--port', '65536']), /--port/);

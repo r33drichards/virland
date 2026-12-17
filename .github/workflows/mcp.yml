@@ -1,0 +1,27 @@
+name: MCP interfaces
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  mcp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Build the pinned gateway
+        run: nix build --no-update-lock-file .#agentgateway
+      - run: npm ci --prefix guest/unkernel --ignore-scripts --no-audit --no-fund
+      - name: Exercise code and direct modes over stdio and HTTP
+        env:
+          VIRLAND_AGENTGATEWAY: ${{ github.workspace }}/result/bin/agentgateway
+        run: node --test guest/unkernel/test-interfaces.mjs guest/unkernel/test-guest-gateway.mjs scripts/test-gateway.mjs

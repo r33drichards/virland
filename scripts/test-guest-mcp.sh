@@ -15,7 +15,8 @@ trap cleanup EXIT
 url=$("$cli" inspect smoke | jq -er .mcp)
 # The MCP gateway may still be starting when the guest shell becomes ready.
 for attempt in 1 2 3 4; do
-    if python3 "$root/guest/unkernel/computer-use/smoke.py" --url "$url" --mcp-only; then
+    if python3 "$root/guest/unkernel/computer-use/smoke.py" --url "$url" --mcp-only &&
+        python3 "$root/guest/unkernel/computer-use/smoke.py" --url "$url/direct" --direct --mcp-only; then
         exit 0
     fi
     if (( attempt < 4 )); then sleep 3; fi

@@ -14,6 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { controlSocket, listenControl } from '../guest/unkernel/control.mjs';
+import { guestGatewayConfig } from '../guest/unkernel/computer-use/mcp-gateway.mjs';
 
 const cli = process.env.VIRLAND_CLI || fileURLToPath(new URL('./virland', import.meta.url));
 const runtime = process.env.VIRLAND_CLI
@@ -35,7 +36,7 @@ test('MCP HTTP requires its own bearer token', async t => {
   }
 });
 
-async function startHttp(t, env, { bind, cert, key } = {}) {
+async function startHttp(t, env, { bind, cert, key, toolMode } = {}) {
   const address = bind ?? '127.0.0.1';
   const probe = createServer();
   probe.listen(0, address);
@@ -47,6 +48,7 @@ async function startHttp(t, env, { bind, cert, key } = {}) {
   const args = ['mcp', '--transport', 'http', '--port', String(port)];
   if (bind) args.push('--bind', bind);
   if (cert) args.push('--tls-cert', cert, '--tls-key', key);
+  if (toolMode) args.push('--tool-mode', toolMode);
   const server = spawn(cli, args, {
     env: { ...env, VIRLAND_MCP_TOKEN: token }, stdio: ['ignore', 'ignore', 'pipe'],
   });
@@ -139,6 +141,7 @@ async function guest(t, root, name, minimal = false) {
     assert.equal(req.headers.authorization, undefined);
     assert.equal(req.headers.origin, undefined);
     assert.equal(req.headers.host, `127.0.0.1:${server.address().port}`);
+    if (req.url !== '/mcp') return res.writeHead(404).end();
     if (!state.ready) return res.writeHead(503).end();
     if (req.method !== 'POST') return res.writeHead(405, { Allow: 'POST' }).end();
     let body = '';
@@ -174,6 +177,7 @@ async function guest(t, root, name, minimal = false) {
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  state.port = server.address().port;
   t.after(() => { server.close(); server.closeAllConnections(); });
   const directory = join(root, 'instances', name);
   await mkdir(directory, { recursive: true });
@@ -183,6 +187,142 @@ async function guest(t, root, name, minimal = false) {
     await send({ type: 'status', phase: state.phase });
   }));
   return state;
+}
+
+// Real guest Agentgateway + real stdio workers, behind the real host gateway.
+// The HTTP fixture is the separate code endpoint; it must never execute a call
+// made in direct mode. Identical worker tool names exercise both namespaces.
+async function directGuest(t, root, name) {
+  const code = await guest(t, root, name);
+  code.tasks = false;
+  code.ready = true;
+  const directory = join(root, 'instances', name);
+  const workers = {};
+  for (const server of ['browser', 'exec']) {
+    const path = join(directory, server);
+    await writeFile(path, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const server = ${JSON.stringify(server)};
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) continue;
+  let result;
+  if (method === 'initialize') result = {
+    protocolVersion: params.protocolVersion, serverInfo: { name: server, version: '1' }, capabilities: { tools: {} },
+  };
+  else if (method === 'tools/list') result = { tools: [{
+    name: 'echo', description: server + ' echo',
+    inputSchema: { type: 'object', properties: { value: { type: 'string' }, fail: { type: 'boolean' } }, required: ['value'] },
+    outputSchema: { type: 'object', properties: { server: { type: 'string' }, arguments: { type: 'object' } }, required: ['server', 'arguments'] },
+    annotations: { readOnlyHint: true },
+  }] };
+  else if (method === 'tools/call' && params.name === 'echo') result = {
+    isError: Boolean(params.arguments.fail), structuredContent: { server, arguments: params.arguments },
+    content: [{ type: 'text', text: JSON.stringify(params.arguments) }, { type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' }],
+  };
+  else { console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Unknown method or tool' } })); continue; }
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+}
+`, { mode: 0o700 });
+    workers[server] = path;
+  }
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const config = guestGatewayConfig({ port, codePort: code.port,
+    browserCommand: workers.browser, execCommand: workers.exec, rootless: true });
+  const path = join(directory, 'gateway.json');
+  await writeFile(path, JSON.stringify(config));
+  await writeFile(join(directory, 'config.json'), JSON.stringify({ mcpPort: port }));
+  const executable = process.env.VIRLAND_AGENTGATEWAY || (process.env.VIRLAND_CLI
+    ? join(dirname(cli), '../lib/agentgateway')
+    : fileURLToPath(new URL('../build/agentgateway/agentgateway', import.meta.url)));
+  const process_ = spawn(executable, ['-f', path], {
+    env: { ...process.env, ADMIN_ADDR: 'off', STATS_ADDR: 'off', READINESS_ADDR: 'off' },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let log = '';
+  process_.stderr.on('data', data => { log += data; });
+  const exited = once(process_, 'exit');
+  t.after(async () => { process_.kill(); await exited; });
+  const url = `http://127.0.0.1:${port}/mcp`;
+  let ready = false;
+  for (let i = 0; i < 100 && process_.exitCode === null; i++) {
+    const response = await fetch(url + '/direct', { method: 'HEAD' }).catch(() => undefined);
+    if (response?.status === 405 && response.headers.get('allow')?.includes('POST')) { ready = true; break; }
+    await delay(100);
+  }
+  assert.ok(ready, log);
+  return { code, url };
+}
+
+for (const mode of ['stdio', 'http']) {
+  test(`direct ${mode} mode dispatches downstream tools without run_js and follows guest membership`, { timeout: 60_000 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'vg-'));
+    const env = { ...process.env, VIRLAND_STATE_DIR: root, TMPDIR: root };
+    const first = await directGuest(t, root, 'work');
+    const second = await directGuest(t, root, 'other');
+    const old = await guest(t, root, 'old');
+    // The old HTTP fixture accepts only /mcp, not the new direct endpoint.
+    old.phase = 'running';
+    old.ready = true;
+    const http = mode === 'http' ? await startHttp(t, env, { toolMode: 'direct' }) : undefined;
+    const transport = http?.transport ?? new StdioClientTransport({ command: cli, args: ['mcp', '--tool-mode', 'direct'], env });
+    const client = new Client({ name: 'direct-test', version: '1' });
+    t.after(async () => { await client.close(); await rm(root, { recursive: true, force: true }); });
+    let changes = 0;
+    client.setNotificationHandler(require('@modelcontextprotocol/sdk/types.js').ToolListChangedNotificationSchema, () => { changes++; });
+    await client.connect(transport);
+    const hostPrefix = http ? 'virland.host_' : '';
+    const before = (await client.listTools()).tools.map(tool => tool.name).sort();
+    assert.ok(before.includes(hostPrefix + 'host_resources'));
+    async function membership(change, guests) {
+      const previous = changes;
+      change();
+      for (let i = 0; i < 120 && changes === previous; i++) await delay(100);
+      assert.ok(changes > previous, 'missing direct tools/list_changed');
+      const tools = (await client.listTools()).tools;
+      assert.deepEqual(tools.map(tool => tool.name).sort(), [...before,
+        ...guests.flatMap(name => [name + '_browser_echo', name + '_exec_echo'])].sort());
+      return tools;
+    }
+    const tools = await membership(() => { first.code.phase = 'running'; }, ['work']);
+    const tool = tools.find(tool => tool.name === 'work_browser_echo');
+    assert.equal(tool.inputSchema.properties.value.type, 'string');
+    assert.deepEqual(tool.inputSchema.required, ['value']);
+    assert.equal(tool.outputSchema.properties.server.type, 'string');
+    assert.equal(tool.annotations.readOnlyHint, true);
+    await membership(() => { second.code.phase = 'running'; }, ['work', 'other']);
+    for (const name of ['work', 'other']) for (const server of ['browser', 'exec']) {
+      const arguments_ = { value: 'literal "quotes", $variables and Unicode: λ' };
+      const result = await client.callTool({ name: name + '_' + server + '_echo', arguments: arguments_ });
+      assert.deepEqual(result.structuredContent, { server, arguments: arguments_ });
+      assert.deepEqual(result.content, [
+        { type: 'text', text: JSON.stringify(arguments_) },
+        { type: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' },
+      ]);
+      assert.equal(result.isError, false);
+    }
+    assert.equal((await client.callTool({ name: 'work_exec_echo', arguments: { value: 'failure', fail: true } })).isError, true);
+    // No discovery or execution in direct mode should contact the code backend.
+    assert.deepEqual(first.code.requests, []);
+    assert.deepEqual(second.code.requests, []);
+    await http?.checkAuth();
+    await membership(() => { first.code.phase = 'sleeping'; }, ['other']);
+    await membership(() => { first.code.phase = 'running'; }, ['work', 'other']);
+    await membership(() => { second.code.phase = 'stopped'; }, ['work']);
+    // The code endpoint remains usable by another client at the same time.
+    const codeClient = new Client({ name: 'code-test', version: '1' });
+    try {
+      await codeClient.connect(new StreamableHTTPClientTransport(new URL(first.url)));
+      assert.deepEqual((await codeClient.listTools()).tools.map(tool => tool.name), ['run_js']);
+    } finally { await codeClient.close(); }
+    if (http) await transport.terminateSession();
+    await client.close();
+    await http?.stop();
+  });
 }
 
 test('a client without task support sees guests already running at startup', { timeout: 30_000 }, async t => {

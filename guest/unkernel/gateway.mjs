@@ -30,9 +30,9 @@ async function probePort(bindAddress, requested = 0) {
 
 // The supervisor can be running before MCP-JS is ready. Probe only new
 // targets so discovery neither boots sleeping VMs nor resets their idle timers.
-async function ready(port, signal) {
+async function ready(port, path, signal) {
   try {
-    const response = await fetch(`http://${loopback}:${port}/mcp`, {
+    const response = await fetch(`http://${loopback}:${port}${path}`, {
       method: 'HEAD', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
     });
@@ -42,13 +42,13 @@ async function ready(port, signal) {
   }
 }
 
-async function guestTargets(instances, active, port, signal) {
+async function guestTargets(instances, active, port, path, signal) {
   const targets = await Promise.all(instances.map(async vm => {
     if (vm.state !== 'running' || vm.minimal) return;
     const { name, mcpPort } = vm;
     if (!namePattern.test(name) || !Number.isInteger(mcpPort) || mcpPort < 1 || mcpPort > 65535 ||
         mcpPort === port || vm.mcp !== `http://${loopback}:${mcpPort}/mcp`) return;
-    if (active.get(name) !== mcpPort && !await ready(mcpPort, signal)) return;
+    if (active.get(name) !== mcpPort && !await ready(mcpPort, path, signal)) return;
     return [name, mcpPort];
   }));
   return new Map(targets.filter(Boolean));
@@ -93,11 +93,11 @@ function configuration(bindAddress, port, token, tls, url) {
   };
 }
 
-async function configure(file, config, guests) {
+async function configure(file, config, guests, path) {
   config.mcp.targets = [
     { name: host, stdio: { cmd: process.execPath, args: [cli, 'mcp', '--host-only'] } },
     ...Array.from(guests, ([name, port]) => ({
-      name, mcp: { host: loopback, port, path: '/mcp' },
+      name, mcp: { host: loopback, port, path },
       // The listener validates Origin. MCP-JS expects its own loopback Host.
       policies: {
         transformations: {
@@ -170,7 +170,8 @@ async function bridge(stdio, http, signal) {
   await stdio.start();
 }
 
-export async function serveGateway(executable, cwd, instances, listener) {
+export async function serveGateway(executable, cwd, instances, listener, toolMode = 'code') {
+  const guestPath = toolMode === 'direct' ? '/mcp/direct' : '/mcp';
   if (listener && (!listener.token || !/^[A-Za-z0-9._~+/-]+=*$/.test(listener.token))) {
     throw new Error('Set VIRLAND_MCP_TOKEN to a valid bearer token for --transport http');
   }
@@ -199,8 +200,8 @@ export async function serveGateway(executable, cwd, instances, listener) {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
-    let active = await guestTargets(await instances(), new Map(), reservedPort, signal);
-    await configure(file, config, active);
+    let active = await guestTargets(await instances(), new Map(), reservedPort, guestPath, signal);
+    await configure(file, config, active, guestPath);
     const env = {
       RUST_LOG: 'warn', ...process.env,
       ADMIN_ADDR: 'off', STATS_ADDR: 'off', READINESS_ADDR: 'unix:' + readiness,
@@ -233,9 +234,9 @@ export async function serveGateway(executable, cwd, instances, listener) {
     }
     while (!signal.aborted) {
       await delay(1000, undefined, { signal });
-      const guests = await guestTargets(await instances(), active, reservedPort, signal);
+      const guests = await guestTargets(await instances(), active, reservedPort, guestPath, signal);
       if (guests.size === active.size && Array.from(guests).every(([name, p]) => active.get(name) === p)) continue;
-      await configure(file, config, guests);
+      await configure(file, config, guests, guestPath);
       active = guests;
     }
     signal.throwIfAborted();
