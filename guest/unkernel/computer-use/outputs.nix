@@ -4,6 +4,8 @@
   computer-use,
   mcp-exec,
   mcpjs,
+  agentgateway,
+  rust-overlay,
   ...
 }:
 let
@@ -41,8 +43,10 @@ let
           command = "computer-use-exec";
         }
       ]);
-      gateway = pkgs.writeShellApplication {
-        name = "computer-use-mcp-js";
+      guestAgentgateway = (pkgs.extend rust-overlay.overlays.default).callPackage
+        ../../../host/agentgateway.nix { src = agentgateway; };
+      codeGateway = pkgs.writeShellApplication {
+        name = "computer-use-mcp-code";
         runtimeInputs = [ pkgs.coreutils ];
         text = ''
           data_dir="''${DATA_DIR:-/data}"
@@ -65,6 +69,16 @@ let
           export MCP_V8_INSTRUCTIONS
           export MCP_V8_POLICIES_JSON='{"mcp_tools":{"policies":[{"url":"file://${ops + "/mcp_tools.rego"}"}]},"filesystem":{"policies":[{"url":"file://${ops + "/filesystem.rego"}"}]}}'
           exec ${server}/bin/server "$@"
+        '';
+      };
+      gateway = pkgs.writeShellApplication {
+        # Keep the desktop entrypoint's existing command name.
+        name = "computer-use-mcp-js";
+        runtimeInputs = [ pkgs.coreutils pkgs.nodejs_22 ];
+        text = ''
+          umask 077
+          exec node ${./mcp-gateway.mjs} \
+            ${codeGateway}/bin/computer-use-mcp-code ${guestAgentgateway}/bin/agentgateway ${mcpServers}
         '';
       };
       # Mirror the rootfs pieces from the upstream Dockerfile without using it.

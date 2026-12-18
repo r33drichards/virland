@@ -30,25 +30,40 @@ async function probePort(bindAddress, requested = 0) {
 
 // The supervisor can be running before MCP-JS is ready. Probe only new
 // targets so discovery neither boots sleeping VMs nor resets their idle timers.
-async function ready(port, signal) {
+async function ready(port, path, signal) {
   try {
-    const response = await fetch(`http://${loopback}:${port}/mcp`, {
+    const response = await fetch(`http://${loopback}:${port}${path}`, {
       method: 'HEAD', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
     });
-    return response.ok || (response.status === 405 && response.headers.get('allow')?.includes('POST'));
+    if (response.status === 404) return 'missing';
+    // Agentgateway rejects HEAD with 405 but does not include Allow.
+    return response.ok || response.status === 405;
   } catch {
     return false;
   }
 }
 
-async function guestTargets(instances, active, port, signal) {
+async function guestTargets(instances, active, unsupported, port, path, signal) {
+  // A known legacy guest should not be kept awake by a failing probe every
+  // second. Retry when it leaves running state or its endpoint changes.
+  for (const [name, mcpPort] of unsupported) {
+    if (!instances.some(vm => vm.name === name && vm.state === 'running' && vm.mcpPort === mcpPort)) unsupported.delete(name);
+  }
   const targets = await Promise.all(instances.map(async vm => {
     if (vm.state !== 'running' || vm.minimal) return;
     const { name, mcpPort } = vm;
     if (!namePattern.test(name) || !Number.isInteger(mcpPort) || mcpPort < 1 || mcpPort > 65535 ||
         mcpPort === port || vm.mcp !== `http://${loopback}:${mcpPort}/mcp`) return;
-    if (active.get(name) !== mcpPort && !await ready(mcpPort, signal)) return;
+    if (unsupported.get(name) === mcpPort) return;
+    if (active.get(name) !== mcpPort) {
+      const status = await ready(mcpPort, path, signal);
+      if (status === 'missing' && path === '/direct/mcp') {
+        unsupported.set(name, mcpPort);
+        console.error(`Guest "${name}" has no direct MCP endpoint; update its guest image to use --tool-mode direct.`);
+      }
+      if (status !== true) return;
+    }
     return [name, mcpPort];
   }));
   return new Map(targets.filter(Boolean));
@@ -93,11 +108,11 @@ function configuration(bindAddress, port, token, tls, url) {
   };
 }
 
-async function configure(file, config, guests) {
+async function configure(file, config, guests, path) {
   config.mcp.targets = [
     { name: host, stdio: { cmd: process.execPath, args: [cli, 'mcp', '--host-only'] } },
     ...Array.from(guests, ([name, port]) => ({
-      name, mcp: { host: loopback, port, path: '/mcp' },
+      name, mcp: { host: loopback, port, path },
       // The listener validates Origin. MCP-JS expects its own loopback Host.
       policies: {
         transformations: {
@@ -170,7 +185,8 @@ async function bridge(stdio, http, signal) {
   await stdio.start();
 }
 
-export async function serveGateway(executable, cwd, instances, listener) {
+export async function serveGateway(executable, cwd, instances, listener, toolMode = 'code') {
+  const guestPath = toolMode === 'direct' ? '/direct/mcp' : '/mcp';
   if (listener && (!listener.token || !/^[A-Za-z0-9._~+/-]+=*$/.test(listener.token))) {
     throw new Error('Set VIRLAND_MCP_TOKEN to a valid bearer token for --transport http');
   }
@@ -192,6 +208,7 @@ export async function serveGateway(executable, cwd, instances, listener) {
   const file = join(directory, 'config.yaml');
   const readiness = join(directory, 'ready.sock');
   const controller = new AbortController();
+  const unsupported = new Map();
   const { signal } = controller;
   const stop = () => controller.abort();
   let stdio, http;
@@ -199,8 +216,8 @@ export async function serveGateway(executable, cwd, instances, listener) {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
-    let active = await guestTargets(await instances(), new Map(), reservedPort, signal);
-    await configure(file, config, active);
+    let active = await guestTargets(await instances(), new Map(), unsupported, reservedPort, guestPath, signal);
+    await configure(file, config, active, guestPath);
     const env = {
       RUST_LOG: 'warn', ...process.env,
       ADMIN_ADDR: 'off', STATS_ADDR: 'off', READINESS_ADDR: 'unix:' + readiness,
@@ -233,9 +250,9 @@ export async function serveGateway(executable, cwd, instances, listener) {
     }
     while (!signal.aborted) {
       await delay(1000, undefined, { signal });
-      const guests = await guestTargets(await instances(), active, reservedPort, signal);
+      const guests = await guestTargets(await instances(), active, unsupported, reservedPort, guestPath, signal);
       if (guests.size === active.size && Array.from(guests).every(([name, p]) => active.get(name) === p)) continue;
-      await configure(file, config, guests);
+      await configure(file, config, guests, guestPath);
       active = guests;
     }
     signal.throwIfAborted();

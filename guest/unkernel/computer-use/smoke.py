@@ -77,7 +77,7 @@ def http_transport(url):
     return exchange
 
 
-async def smoke(exchange, desktop=False, unkernel=True, mcp_only=False):
+async def smoke(exchange, desktop=False, unkernel=True, mcp_only=False, direct=False):
     seq = 0
 
     async def send(method, params, request=True):
@@ -101,6 +101,11 @@ async def smoke(exchange, desktop=False, unkernel=True, mcp_only=False):
     await send("notifications/initialized", {}, False)
     tools = await send("tools/list", {})
     names = {tool["name"] for tool in tools["tools"]}
+    if direct:
+        assert {"browser_browser_execute", "browser_desktop_execute", "exec_exec", "exec_stream_logs"} <= names, names
+        assert "run_js" not in names and not any(name.startswith("runjs__") for name in names), names
+        await smoke_direct(send, desktop, mcp_only)
+        return
     assert "run_js" in names
     assert not any(name.startswith("runjs__") for name in names), names
 
@@ -188,9 +193,50 @@ console.log("desktop-id:" + data.id);
     print(checks + " passed.")
 
 
+async def smoke_direct(send, desktop, mcp_only):
+    async def call(name, arguments):
+        return await send("tools/call", {"name": name, "arguments": arguments})
+
+    # The native exec tool, not JavaScript, performs the storage round trip.
+    command = r'''set -eu
+file=$(mktemp /data/.virland-direct-smoke.XXXXXX)
+trap 'rm -f "$file"' EXIT
+printf direct-storage-ok > "$file"
+test "$(cat "$file")" = direct-storage-ok
+printf direct-storage-ok
+'''
+    result = await call("exec_exec", {"bin": "/bin/sh", "args": ["-c", command], "timeout": 10})
+    job = result.get("structuredContent") or json.loads(result["content"][0]["text"])
+    assert job.get("id"), result
+    for _ in range(40):
+        status = json.dumps(await call("exec_stream_logs", {"id": job["id"], "offset": 0}))
+        if "completed:0" in status and "direct-storage-ok" in status:
+            break
+        await asyncio.sleep(0.25)
+    else:
+        raise RuntimeError("Direct exec did not complete the guest storage round trip")
+    if not mcp_only:
+        result = await call("browser_browser_execute", {
+            "tab": "virland-direct-smoke", "close": desktop,
+            "operations": [
+                {"type": "navigate", "params": {"url": "about:blank"}},
+                {"type": "setContent", "params": {"html": "<title>Virland Direct Smoke</title>"}},
+                {"type": "evaluate", "params": {"script": "document.title"}},
+            ],
+        })
+        assert "Virland Direct Smoke" in json.dumps(result), result
+        result = await call("browser_desktop_execute", {"operations": [
+            {"type": "screen.width"}, {"type": "screen.height"}, {"type": "screen.grab"},
+        ]})
+        assert any(c["type"] == "image" and c.get("data", "").startswith("iVBOR") for c in result["content"]), result
+    print("Direct MCP discovery and native exec storage round trip passed" +
+          ("." if mcp_only else ", including browser and desktop image results."))
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp-only", action="store_true", help="stop after guest storage round trip")
+    parser.add_argument("--direct", action="store_true", help="exercise downstream tools without run_js (use a /direct/mcp URL)")
     parser.add_argument("--url", help="Streamable HTTP MCP endpoint")
     parser.add_argument("--desktop", action="store_true", help="check the XFCE screenshot and X11 environment")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="stdio MCP command")
@@ -199,10 +245,10 @@ async def main():
         if args.url:
             parser.error("--url and a stdio command are mutually exclusive")
         async with stdio_transport(args.command) as exchange:
-            await smoke(exchange, desktop=True, unkernel=False, mcp_only=args.mcp_only)
+            await smoke(exchange, desktop=True, unkernel=False, mcp_only=args.mcp_only, direct=args.direct)
     else:
         url = args.url or "http://127.0.0.1:8080/mcp"
-        await smoke(http_transport(url), desktop=args.desktop or not args.url, mcp_only=args.mcp_only)
+        await smoke(http_transport(url), desktop=args.desktop or not args.url, mcp_only=args.mcp_only, direct=args.direct)
 
 
 if __name__ == "__main__":

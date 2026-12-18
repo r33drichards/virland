@@ -553,7 +553,7 @@ async function main(argv) {
       } : undefined,
     } : undefined;
     return serveGateway(resolve(invocationDirectory, executable), invocationDirectory,
-      () => configs({ live: true, skipUnavailable: true }), listener);
+      () => configs({ live: true, skipUnavailable: true }), listener, input.toolMode);
   }
   if (command === 'host_resources') {
     const { hostResources } = await import('./resources.mjs');

@@ -54,6 +54,7 @@ export const operations = {
   detach: operation('Hide a guest window and keep its app running', window),
   mcp: operation('Serve host and running guest tools over stdio or Streamable HTTP', {}, {
     transport: { ...string, description: 'stdio (default) or http (requires VIRLAND_MCP_TOKEN)' },
+    toolMode: { ...string, description: 'code (default, run_js) or direct (downstream tools; requires an updated guest)' },
     bindAddress: { ...string, short: '--bind', description: 'HTTP listener IPv4 or IPv6 address (default 127.0.0.1)' },
     port: { ...integer, maximum: 65535, description: 'HTTP listener port (default 8788)' },
     tlsCert: { ...string, description: 'PEM certificate chain for HTTPS' },
@@ -132,6 +133,8 @@ export function parseCommand([command, ...args]) {
   if (command === 'mcp') {
     const transport = input.transport ?? 'stdio';
     if (!['stdio', 'http'].includes(transport)) throw new Error('Use --transport stdio or --transport http');
+    if (!['code', 'direct'].includes(input.toolMode ?? 'code')) throw new Error('Use --tool-mode code or --tool-mode direct');
+    if (input.hostOnly && input.toolMode) throw new Error('--tool-mode cannot be used with --host-only');
     if (transport !== 'http') {
       const option = ['port', 'bindAddress', 'tlsCert', 'tlsKey'].find(key => key in input);
       if (option) throw new Error(optionName(option) + ' requires --transport http');

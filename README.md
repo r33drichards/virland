@@ -179,6 +179,40 @@ For MCP-JS tasks, negotiate protocol `2025-11-25` with
 Pass the returned `taskId` unchanged to `tasks/get` or `tasks/cancel` on the
 same connection. The gateway uses the guest prefix to route task requests.
 
+### Direct downstream tools (no code mode)
+
+Use `virland mcp --tool-mode direct` to expose the guest's downstream MCP
+servers as ordinary tools instead of `run_js`. Code mode remains the default;
+`--tool-mode code` selects it explicitly. For a stdio client:
+
+```json
+{
+  "mcpServers": {
+    "virland": { "command": "virland", "args": ["mcp", "--tool-mode", "direct"] }
+  }
+}
+```
+
+For Streamable HTTP, add `--tool-mode direct` to the `virland mcp --transport
+http` command below. Authentication, host operations and dynamic guest discovery
+are unchanged. `--host-only` cannot be combined with `--tool-mode`.
+
+For a guest named `work`, tools include `work_browser_browser_execute`,
+`work_browser_desktop_execute`, `work_exec_exec` and `work_exec_stream_logs`.
+Pass the downstream tool's JSON arguments directly; schemas, structured results,
+images and tool errors travel through MCP, without JavaScript or instructional
+stubs. The guest name and downstream server name distinguish tools across guests.
+
+This requires a guest image built from this revision or newer. Rebuild/update
+older guests before using direct mode; they do not expose the new endpoint and
+are skipped in direct-mode discovery. There is no fallback to `run_js`. Custom
+guest images must provide their own `/direct/mcp` endpoint to participate.
+The existing guest URL ending in `/mcp` continues to provide code mode; replace
+that path with `/direct/mcp` to access downstream tools directly. Both endpoints
+share the same forwarded port and can be used by separate clients at the same time. Direct mode
+does not run MCP-JS policies: it grants the native browser/exec tools to the same
+trusted clients, so it is not a more restricted execution sandbox.
+
 ### MCP over Streamable HTTP
 
 Generate a random token once and give the same value to Virland and your
