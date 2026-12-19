@@ -16,6 +16,7 @@ const settings = {
   webPort: { ...integer, minimum: 0, maximum: 65535, description: 'Serve the rootless desktop on loopback (0 disables)' },
   forward: { type: 'array', minItems: 1, items: { ...string, pattern: '^[0-9]+:[0-9]+$' }, description: 'Repeat HOST:GUEST for each port' },
   clearForwards: { ...flag, description: 'Remove extra port forwards' },
+  runtime: { type: 'string', enum: ['node', 'clever-wasm'], description: 'Wasm runtime, node (default) or clever-wasm (experimental)' },
   cpus: integer,
   memoryMib: integer,
   headless: flag,

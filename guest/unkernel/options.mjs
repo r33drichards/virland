@@ -12,6 +12,7 @@ export const defaults = {
   desktop: false,
   headless: linuxHost,
   minimal: false,
+  runtime: 'node',
   idleTimeoutMs: 0,
 };
 
@@ -55,6 +56,9 @@ export function parseOptions(args, base = defaults) {
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     switch (flag) {
+      case '--runtime':
+        options.runtime = args[++i];
+        break;
       case '--minimal':
         options.minimal = true;
         options.headless = true;
@@ -99,6 +103,11 @@ export function parseOptions(args, base = defaults) {
       default:
         throw new Error(`Unknown option: ${flag}`);
     }
+  }
+  if (!['node', 'clever-wasm'].includes(options.runtime)) throw new Error('Use --runtime node or --runtime clever-wasm');
+  if (options.runtime === 'clever-wasm') {
+    if (options.cpus > 16) throw new Error('clever-wasm supports 1–16 CPUs');
+    if (options.memoryMiB < 32 || options.memoryMiB > 4095) throw new Error('clever-wasm supports 32–4095 MiB of memory');
   }
   if (options.minimal && (options.desktop || !options.headless)) throw new Error('The minimal guest is headless only');
   if (linuxHost && !options.headless) throw new Error('Linux hosts require --headless');

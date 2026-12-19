@@ -23,6 +23,7 @@ cleanup() {
 trap cleanup EXIT
 
 options=(--headless --cpus 2 --memory-mib 2048)
+if [[ -n ${VIRLAND_TEST_RUNTIME:-} ]]; then options+=(--runtime "$VIRLAND_TEST_RUNTIME"); fi
 if [[ -n ${2:-} ]]; then options+=(--wasm-image "$2"); fi
 "$cli" create wasm-test "${options[@]}"
 "$cli" start wasm-test

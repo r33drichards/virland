@@ -10,7 +10,9 @@ cleanup() {
     rm -rf "$state"
 }
 trap cleanup EXIT
-"$cli" create smoke --headless --wasm-image "${1:?Pass a Virland Wasm guest image}"
+options=(--headless --wasm-image "${1:?Pass a Virland Wasm guest image}")
+if [[ -n ${VIRLAND_TEST_RUNTIME:-} ]]; then options+=(--runtime "$VIRLAND_TEST_RUNTIME"); fi
+"$cli" create smoke "${options[@]}"
 "$cli" start smoke
 url=$("$cli" inspect smoke | jq -er .mcp)
 # The MCP gateway may still be starting when the guest shell becomes ready.

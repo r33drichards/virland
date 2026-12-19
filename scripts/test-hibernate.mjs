@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+const runtime = process.env.VIRLAND_TEST_RUNTIME;
 const run = promisify(execFile);
 const cli = process.env.VIRLAND_CLI || fileURLToPath(new URL('./virland', import.meta.url));
 
@@ -39,9 +40,10 @@ test('on-demand boot, disk hibernation, MCP HTTP and TCP wake', { timeout: 120_0
     }
     assert.fail(`Expected ${state}, saw ${(await inspect()).state}`);
   }
-  const port = await freePort();
-  await command('create', '--minimal', '--cpus', '2', '--memory-mib', '384',
-    '--idle-timeout', '2s', '--forward', `${port}:8500`);
+  // Other test files use their own registry and can pick the same default MCP port.
+  const [port, mcpPort] = await Promise.all([freePort(), freePort()]);
+  await command('create', '--minimal', ...(runtime ? ['--runtime', runtime] : []), '--cpus', '2', '--memory-mib', '384',
+    '--idle-timeout', '2s', '--mcp-port', String(mcpPort), '--forward', `${port}:8500`);
   t.after(async () => {
     await command('stop');
     await rm(root, { recursive: true, force: true });
@@ -94,12 +96,14 @@ SH
 
   // A rejected restore must retain the original memory and never cold boot.
   const manifest = join(saved, 'manifest.json');
-  const original = await readFile(manifest, 'utf8');
-  await writeFile(manifest, JSON.stringify({ ...JSON.parse(original), sha256: 'broken' }));
+  const original = JSON.parse(await readFile(manifest, 'utf8'));
+  // Existing V8 checkpoints predate runtime selection.
+  if (!runtime || runtime === 'node') delete original.runtime;
+  await writeFile(manifest, JSON.stringify({ ...original, sha256: 'broken' }));
   await command('start', '--on-demand');
   await assert.rejects(command('start'), /checksum mismatch/);
   assert.equal((await inspect()).state, 'sleeping');
-  await writeFile(manifest, original);
+  await writeFile(manifest, JSON.stringify(original));
 
   const socket = createConnection(port, '127.0.0.1');
   try {
