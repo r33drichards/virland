@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -44,13 +44,15 @@ test('the native image reader separates the kernel, data template and read-only 
   }
 });
 
-test('runtime selection is opt-in and round trips through the shared IDL', () => {
-  assert.equal(parseOptions([]).runtime, 'node');
+test('new guests default to clever-wasm and both runtimes round trip through the IDL', () => {
+  assert.equal(parseOptions([]).runtime, 'clever-wasm');
   for (const command of ['create', 'update', 'restore']) {
     const schema = tools.find(t => t.name === command).inputSchema;
     assert.deepEqual(schema.properties.runtime.enum, ['node', 'clever-wasm']);
-    const args = commandArgs(command, { name: 'test', label: 'saved', runtime: 'clever-wasm' });
-    assert.equal(parseOptions(parseCommand(args).guestArgs).runtime, 'clever-wasm');
+    for (const runtime of schema.properties.runtime.enum) {
+      const args = commandArgs(command, { name: 'test', label: 'saved', runtime });
+      assert.equal(parseOptions(parseCommand(args).guestArgs).runtime, runtime);
+    }
   }
   for (const runtime of ['unknown', undefined]) {
     assert.throws(() => parseOptions(['--runtime', runtime]), /--runtime/);
@@ -58,7 +60,7 @@ test('runtime selection is opt-in and round trips through the shared IDL', () =>
   const native = ['--runtime', 'clever-wasm'];
   assert.throws(() => parseOptions([...native, '--cpus', '17']), /CPUs/);
   for (const mib of ['31', '4096']) assert.throws(() => parseOptions([...native, '--memory-mib', mib]), /MiB/);
-  assert.equal(parseOptions(['--memory-mib', '4096']).memoryMiB, 4096);
+  assert.equal(parseOptions(['--runtime', 'node', '--memory-mib', '4096']).memoryMiB, 4096);
 });
 
 async function setup(t, vars = {}, cpus = 1) {
@@ -72,13 +74,38 @@ async function setup(t, vars = {}, cpus = 1) {
   async function create(name) {
     const command = async (verb, ...args) =>
       (await run(cli, [verb, name, ...args], { env, timeout: 90_000 })).stdout.trim();
-    await command('create', '--minimal', '--runtime', 'clever-wasm', '--cpus', String(cpus), '--memory-mib', '256');
+    await command('create', '--minimal', '--cpus', String(cpus), '--memory-mib', '256');
     instances.push(command);
     const inspect = async () => JSON.parse(await command('inspect'));
     return { command, inspect, directory: (await inspect()).directory };
   }
   return { ...await create('cw'), create, env };
 }
+
+test('existing V8 configs and disk snapshots without a runtime keep Node', async t => {
+  const { command, directory, env, inspect } = await setup(t);
+  assert.equal((await inspect()).runtime, 'clever-wasm');
+  const path = join(directory, 'config.json');
+  const old = JSON.parse(await readFile(path, 'utf8'));
+  delete old.runtime;
+  await writeFile(path, JSON.stringify(old));
+  assert.equal((await inspect()).runtime, 'node');
+  await command('update', '--memory-mib', '4096');
+  assert.equal((await inspect()).runtime, 'node');
+  await command('update', '--memory-mib', '512', '--runtime', 'clever-wasm');
+  assert.equal((await inspect()).runtime, 'clever-wasm');
+
+  // Restore a pre-runtime-selection snapshot into a separate stopped guest.
+  const saved = join(env.VIRLAND_STATE_DIR, 'snapshots', 'cw', 'before');
+  await mkdir(saved, { recursive: true });
+  old.wasmImage = join(saved, 'guest.wasm');
+  await writeFile(old.wasmImage, Buffer.from('0061736d01000000', 'hex'));
+  await writeFile(join(saved, dataDiskFile), 'disk');
+  await writeFile(join(saved, 'snapshot.json'), JSON.stringify({ version: 2, config: old }));
+  await command('restore', 'before', '--as', 'previous');
+  const restored = await run(cli, ['inspect', 'previous'], { env });
+  assert.equal(JSON.parse(restored.stdout).runtime, 'node');
+});
 
 test('a missing native helper never silently boots Node, even on demand', async t => {
   const { command, inspect } = await setup(t, { VIRLAND_CLEVER_WASM: '/missing/virland-clever-wasm' });
@@ -100,9 +127,10 @@ const linuxTest = {
 
 async function checkGuestJit(t, cpus) {
   const { command, directory, env } = await setup(t, {
-    VIRLAND_LINUX_KWEMU_JIT: '1',
     ...(cpus > 1 ? { CW_UNK_COPY_CODE: '1' } : {}),
   }, cpus);
+  delete env.VIRLAND_LINUX_KWEMU_JIT;
+  delete env.CW_KWEMU_JIT_CAPS;
   const log = () => readFile(join(directory, 'guest.log'), 'utf8');
   await command('start');
   if ((await log()).includes('kwemu interpreter (JIT unavailable)')) {
@@ -110,7 +138,7 @@ async function checkGuestJit(t, cpus) {
   }
   const boot = () => command('exec', '--', 'cat', '/proc/sys/kernel/random/boot_id');
   const id = await boot();
-  for (const enabled of ['1', '0', '1']) {
+  for (const enabled of [undefined, '0', '1']) {
     if (enabled !== env.VIRLAND_LINUX_KWEMU_JIT) {
       // Restart just the on-demand listener so it sees the changed flag.
       await command('stop');

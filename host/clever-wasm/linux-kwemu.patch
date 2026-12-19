@@ -118,7 +118,7 @@ index e20b7fe..3087a2b 100644
 +static int kw_requested(void) {
 +#if defined(__linux__)
 +    const char *flag = getenv("VIRLAND_LINUX_KWEMU_JIT");
-+    return flag && !strcmp(flag, "1");
++    return !flag || strcmp(flag, "0") != 0;
 +#else
 +    return 1;
 +#endif

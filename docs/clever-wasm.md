@@ -1,16 +1,17 @@
 # Running Virland with clever-wasm
 
-Use `--runtime clever-wasm` for a managed guest with a native Wasm JIT.
-Node still runs the CLI, supervisor, desktop and MCP integrations. The
-default `node` runtime runs the guest through the Unkernel SDK and V8.
+New managed guests use clever-wasm, a native Wasm JIT. Node still runs
+the CLI, supervisor, desktop and MCP integrations. Use `--runtime node`
+to run the guest through the Unkernel SDK and V8. Upgrades preserve the
+runtime of existing instances, including older V8 guests.
 
 ## Try it
 
-From the checkout, follow the [minimal guest example](../README.md#try-clever-wasm).
+From the checkout, follow the [minimal guest example](../README.md#develop-from-a-checkout).
 For a full desktop, use the same Virland Wasm image you use with Node.
 
 ```sh
-scripts/virland create desktop-cw --runtime clever-wasm --headless --web-port 18100 \
+scripts/virland create desktop-cw --headless --web-port 18100 \
   --wasm-image /path/to/computer-use.wasm
 scripts/virland start desktop-cw --on-demand
 scripts/virland exec desktop-cw -- uname -a
@@ -28,8 +29,8 @@ The Linux builder stages the filesystem so files whose names differ
 only by case stay distinct on a Mac with case-insensitive storage.
 
 ```sh
-nix build .#virlandWithClever
-result/bin/virland create demo --runtime clever-wasm --minimal
+nix build .#virland
+result/bin/virland create demo --minimal
 result/bin/virland start demo
 result/bin/virland exec demo -- uname -a
 result/bin/virland stop demo
@@ -40,17 +41,19 @@ shut it down. The writable disk and stopped disk snapshots work across
 runtimes. In-memory checkpoints belong to the runtime that saved them.
 
 ```sh
-scripts/virland update fast --runtime node
-scripts/virland start fast
-scripts/virland stop fast
+scripts/virland update desktop-cw --runtime node
+scripts/virland start desktop-cw
+scripts/virland stop desktop-cw
+scripts/virland update desktop-cw --runtime clever-wasm
 ```
 
 ## What changes
 
 * Nix builds [clever-wasm v0.1.1](https://github.com/cleverlang/clever-wasm/releases/tag/v0.1.1)
   from source with the pinned [CleverLang v0.3.3](https://github.com/cleverlang/cleverlang/releases/tag/v0.3.3)
-  compiler. Only the native helper and license ship in the helper package.
-  The default Virland package has no CleverLang dependency. A custom
+  compiler. The standard Nix package and binary archives ship the helper
+  and its license. The compiler is only needed at build time.
+  The previous `virlandWithClever` flake output aliases `virland`. A custom
   `VIRLAND_CLEVER_WASM` must point to an absolute path to Virland's
   `virland-clever-wasm` helper. The upstream command lacks this protocol.
 * The helper runs the kernel, vCPUs and devices in a separate process.
@@ -59,8 +62,8 @@ scripts/virland stop fast
   commands, PTYs, port forwarding and Wayland. Display updates use copied
   buffers. The native host has no shared `kwshm` adapter.
   Upstream's [kwemu host JIT](https://github.com/cleverlang/clever-wasm/blob/v0.1.1/jit/unkernel_host.c)
-  accelerates guest user programs on Apple Silicon. Virland adds an
-  experimental Linux bridge. Linux uses the interpreter by default.
+  accelerates guest user programs on Apple Silicon. Virland enables
+  guest compilation by default on supported Linux hosts too.
 * The code cache lives in `clever-wasm/` under the [Virland state directory](unkernel.md#manage-instances-from-the-host).
   It separates single-CPU and SMP kernels, host features and JIT builds.
   Linux distinguishes ARM64 SHA3 and LSE support, and the selected x86-64
@@ -80,8 +83,8 @@ scripts/virland stop fast
 
 ## Guest applications on Linux
 
-The kernel JIT already runs on ARM64 and x86-64 Linux. The optional
-guest JIT accelerates a different part of the system. Unkernel's kwemu
+The kernel JIT runs on ARM64 and x86-64 Linux. The guest JIT accelerates
+a different part of the system. Unkernel's kwemu
 translator turns frequently executed parts of AArch64 programs into small
 Wasm modules. The helper compiles those modules into host instructions
 and installs them in the calling vCPU's function table.
@@ -94,17 +97,18 @@ Linux. On an older processor use `--runtime node`. AVX-512 is optional.
 Use an isolated instance to try it with a trusted image.
 
 ```sh
-nix build .#virlandWithClever
-result/bin/virland create jit-demo --runtime clever-wasm --minimal --cpus 1 --memory-mib 256
-VIRLAND_LINUX_KWEMU_JIT=1 result/bin/virland start jit-demo
+nix build .#virland
+result/bin/virland create jit-demo --minimal --cpus 1 --memory-mib 256
+result/bin/virland start jit-demo
 result/bin/virland exec jit-demo -- awk 'BEGIN { for (i=1; i<=50000; i++) n=(n+i)%1000003; print n }'
 result/bin/virland hibernate jit-demo
 result/bin/virland stop jit-demo
 ```
 
-Set the flag on the command that starts the listener, including
-`start --on-demand`. The listener keeps that setting through wake-ups.
-Stop the listener and start again without the flag to switch back.
+To disable just the Linux guest JIT, use
+`VIRLAND_LINUX_KWEMU_JIT=0 result/bin/virland start jit-demo`. This also
+works with `start --on-demand`. The listener keeps that setting through
+wake-ups. Stop it and start again without the flag to switch back.
 Each mode has a separate kernel cache. Guest code stays in memory and
 is compiled again after resume. Check `instances/NAME/guest.log` for
 `clever-wasm: kwemu JIT` or `clever-wasm: kwemu interpreter`. Hibernation
@@ -172,8 +176,9 @@ BusyBox startup varied little, while its AWK and gzip jobs ran 4.0×
 and 7.0× as fast. The guest images ship different versions of these
 utilities, so compare the two modes within each image.
 
-The x86-64 tests used QEMU on the ARM64 Linux VM. They check correctness.
-Native Intel and AMD performance remains unmeasured.
+Development tests on x86-64 used QEMU on the ARM64 Linux VM. The release
+workflow also tests the archive on native x86-64 Linux. These are
+correctness tests. Native Intel and AMD performance remains unmeasured.
 
 ## macOS measurements
 
@@ -217,8 +222,8 @@ ignores the thread setting, so the benchmark skips `--serial` there.
 
 ```sh
 mkdir -p build
-nix build .#virlandWithClever -o build/virland-with-clever
-export VIRLAND_CLI="$PWD/build/virland-with-clever/bin/virland"
+nix build .#virland -o build/virland
+export VIRLAND_CLI="$PWD/build/virland/bin/virland"
 node scripts/benchmark-runtime.mjs --runs 7 --serial
 mkdir -p build/unkernel
 nix build .#unkernelImage -o build/unkernel/computer-use-image
@@ -261,6 +266,5 @@ and Python 3. They verify desktop snapshots, live windows, keyboard input
 after resume and the code and direct MCP endpoints.
 
 On Linux the Node suite also switches between guest JIT and interpreter
-across hibernation, using both one and two vCPUs. Set
-`VIRLAND_LINUX_KWEMU_JIT=1` before the shell tests to exercise the bridge
-with the desktop image.
+across hibernation, using both one and two vCPUs. The shell tests exercise
+the default guest JIT with the desktop image on supported Linux hosts.

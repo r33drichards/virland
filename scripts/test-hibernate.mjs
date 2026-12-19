@@ -48,7 +48,8 @@ test('on-demand boot, disk hibernation, MCP HTTP and TCP wake', { timeout: 120_0
     await command('stop');
     await rm(root, { recursive: true, force: true });
   });
-  const { mcp, directory } = await inspect();
+  const { mcp, directory, runtime: selected } = await inspect();
+  assert.equal(selected, runtime ?? 'clever-wasm');
   const saved = join(directory, 'hibernate');
   const memory = join(saved, 'memory');
   await command('start', '--on-demand');
@@ -98,7 +99,15 @@ SH
   const manifest = join(saved, 'manifest.json');
   const original = JSON.parse(await readFile(manifest, 'utf8'));
   // Existing V8 checkpoints predate runtime selection.
-  if (!runtime || runtime === 'node') delete original.runtime;
+  assert.equal(original.runtime, selected);
+  if (selected === 'node') {
+    delete original.runtime;
+    const configPath = join(directory, 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf8'));
+    delete config.runtime;
+    await writeFile(configPath, JSON.stringify(config));
+    assert.equal((await inspect()).runtime, 'node');
+  }
   await writeFile(manifest, JSON.stringify({ ...original, sha256: 'broken' }));
   await command('start', '--on-demand');
   await assert.rejects(command('start'), /checksum mismatch/);

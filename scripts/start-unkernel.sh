@@ -29,6 +29,17 @@ app="$build/Virland Unkernel.app"
 binary="$app/Contents/MacOS/virland-unkernel-host"
 host="$root/host/Sources"
 
+if [[ ${VIRLAND_PREPARE_RUNTIME:-} == clever-wasm && -z ${VIRLAND_CLEVER_WASM:-} ]]; then
+    if command -v nix >/dev/null; then
+        mkdir -p "$root/build"
+        nix --extra-experimental-features 'nix-command flakes' build --no-update-lock-file \
+            "$root#clever-wasm" --out-link "$root/build/clever-wasm"
+    elif [[ ! -x "$root/build/clever-wasm/bin/virland-clever-wasm" ]]; then
+        echo 'Install Nix to build clever-wasm, set VIRLAND_CLEVER_WASM or select --runtime node.' >&2
+        exit 1
+    fi
+fi
+
 if [[ "$preparation" != --prepare-host ]]; then
     if ! cmp -s "$runtime/package-lock.json" "$runtime/node_modules/.virland-lock.json"; then
         npm ci --prefix "$runtime" --ignore-scripts --no-audit --no-fund

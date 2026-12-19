@@ -3,6 +3,9 @@
 #define main unkernel_host_main
 #include "unkernel_driver.c"
 #undef main
+#if defined(__linux__) && defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 // The worker passes a duplex socket on fd 3, its instance lock on fd 4 and
 // the already validated, read-only image on fd 5. All supported hosts are LE.
@@ -157,9 +160,11 @@ int main(int argc, char **argv) {
 
 #if defined(__linux__) && defined(__x86_64__)
     // The kernel compiler emits these instructions even with guest JIT off.
+    // Older Clang releases do not accept "lzcnt" in __builtin_cpu_supports.
+    unsigned eax, ebx, ecx, edx;
     if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi") ||
-        !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("lzcnt") ||
-        !__builtin_cpu_supports("popcnt")) {
+        !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("popcnt") ||
+        !__get_cpuid(0x80000001, &eax, &ebx, &ecx, &edx) || !(ecx & bit_LZCNT)) {
         log_err("the x86-64 kernel JIT requires AVX2, BMI1, BMI2, LZCNT and POPCNT. "
                 "Use --runtime node on this host.");
         return EXIT_HOST;

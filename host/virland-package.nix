@@ -11,7 +11,7 @@
   gnutar,
   util-linux,
   unkernelHost ? null,
-  cleverHost ? null,
+  cleverHost,
   guestImage ? null,
   desktopOperations,
   agentgateway,
@@ -34,7 +34,7 @@ let
 in
 buildNpmPackage {
   pname = "virland";
-  version = "0.3.0";
+  version = "0.4.0";
 
   src = lib.fileset.toSource {
     root = runtime;
@@ -73,9 +73,7 @@ buildNpmPackage {
     runtime="$out/lib/virland"
     mkdir -p "$runtime" "$out/bin"
     cp -R *.mjs node_modules public "$runtime/"
-    ${lib.optionalString (cleverHost != null) ''
-      ln -s ${cleverHost}/bin/virland-clever-wasm "$out/lib/virland-clever-wasm"
-    ''}
+    ln -s ${cleverHost}/bin/virland-clever-wasm "$out/lib/virland-clever-wasm"
     ln -s ${agentgateway}/bin/agentgateway "$out/lib/agentgateway"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"
     makeBinaryWrapper ${lib.getExe nodejs_24} "$out/bin/virland" \

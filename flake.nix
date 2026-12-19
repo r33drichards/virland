@@ -38,7 +38,10 @@
           agentgateway = (pkgs.extend inputs.rust-overlay.overlays.default).callPackage
             ./host/agentgateway.nix { src = inputs.agentgateway; };
           virland = pkgs.callPackage ./host/virland-package.nix (
-            { inherit desktopOperations agentgateway; }
+            {
+              inherit desktopOperations agentgateway;
+              cleverHost = clever-wasm;
+            }
             // nixpkgs.lib.optionalAttrs mac {
               inherit unkernelHost;
               guestImage = systemPackages.unkernelImage;
@@ -48,7 +51,7 @@
         systemPackages
         // {
           inherit virland desktopOperations agentgateway clever-wasm;
-          virlandWithClever = virland.override { cleverHost = clever-wasm; };
+          virlandWithClever = virland; # Backward-compatible package name.
           default = virland;
         }
         // nixpkgs.lib.optionalAttrs mac { inherit unkernelHost; }

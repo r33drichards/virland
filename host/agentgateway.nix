@@ -17,6 +17,7 @@ rustPlatform.buildRustPackage {
   pname = "virland-agentgateway";
   version = "0-unstable-${builtins.substring 0 12 src.rev}";
   inherit src;
+  passthru.rustToolchain = toolchain;
 
   cargoLock = {
     lockFile = src + "/Cargo.lock";

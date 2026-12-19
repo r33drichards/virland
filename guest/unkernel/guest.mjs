@@ -14,7 +14,7 @@ import { createHeadless } from 'wland/headless';
 import { guestPath, listenRuntime, portSocket } from './control.mjs';
 import { consumeHibernation, hibernate, readHibernation } from './hibernate.mjs';
 import { openGuestImage } from './image.mjs';
-import { bootImageFile, dataDiskFile, mappings, parseOptions } from './options.mjs';
+import { bootImageFile, dataDiskFile, mappings, nodeDefaults, parseOptions } from './options.mjs';
 
 const [imagePath, statePath, ...arguments_] = process.argv.slice(2);
 const managed = arguments_[0] === '--managed';
@@ -396,7 +396,7 @@ if (managed) {
   });
 }
 try {
-  const options = parseOptions(managed ? arguments_.slice(1) : arguments_);
+  const options = managed ? parseOptions(arguments_.slice(1)) : parseOptions(arguments_, nodeDefaults);
   if (!managed && options.webPort) throw new Error('Use virland create or update to enable --web-port');
   const { desktop: desktopMode, headless, memoryMiB, cpus } = options;
   minimal = options.minimal;
