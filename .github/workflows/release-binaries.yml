@@ -1,4 +1,4 @@
-name: Linux compatibility builds for v0.4.0
+name: Verify published Virland v0.4.0
 
 on:
   push:
@@ -7,35 +7,78 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-
 jobs:
-  build:
-    name: Build ${{ matrix.target }}
+  install:
+    name: Public install on ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - target: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
+          - target: darwin-arm64
+            runner: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: dadf455bee32380f967becc0caf4c720424c5036
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.3'
-      - run: scripts/build-release.sh
-      - run: scripts/test-release.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: virland-${{ matrix.target }}
-          path: build/release/virland-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-          compression-level: 0
+      - name: Install crane and unpack the public release
+        shell: bash
+        env:
+          ARCHIVE: virland-${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          crane=$(nix build --no-update-lock-file --no-link --print-out-paths --inputs-from . nixpkgs#crane)
+          echo "$crane/bin" >> "$GITHUB_PATH"
+          base=https://github.com/r33drichards/virland/releases/download/v0.4.0
+          curl -fsSL --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
+          curl -fsSL --retry 3 "$base/$ARCHIVE.tar.gz" -o "$ARCHIVE.tar.gz"
+          grep -F "  $ARCHIVE.tar.gz" SHA256SUMS | shasum -a 256 -c -
+          tar -xzf "$ARCHIVE.tar.gz"
+          echo "$PWD/$ARCHIVE/bin" >> "$GITHUB_PATH"
+      - name: Pull the desktop anonymously and verify the guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/no-login" VIRLAND_STATE_DIR="$RUNNER_TEMP/clean-state"
+          mkdir -p "$DOCKER_CONFIG"
+          echo '{}' >"$DOCKER_CONFIG/config.json"
+          virland create work --headless --image ghcr.io/r33drichards/virland/computer-use:v0.4.0
+          virland inspect work | jq -e 'select(.runtime=="clever-wasm" and .image=="ghcr.io/r33drichards/virland/computer-use@sha256:14ba3811916e4ad6e9ea2e2a410011dbc4c1dc097064c5eb45e742aadd502f9c") | {runtime,image}'
+          echo "12bc84168ff6262728621ae52d3e61ff5d897a4e5ea0adbacbe0ccc443007dfb  $(virland inspect work | jq -r .wasmImage)" | shasum -a 256 -c -
+      - name: Boot, hibernate and wake the public guest with both MCP modes
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VIRLAND_STATE_DIR="$RUNNER_TEMP/clean-state"
+          cleanup() {
+            if (( $? != 0 )); then tail -n 60 "$VIRLAND_STATE_DIR/instances/work/guest.log" || true; fi
+            virland stop work || true
+          }
+          trap cleanup EXIT
+          virland start work --on-demand
+          boot_id() { virland exec work -- cat /proc/sys/kernel/random/boot_id </dev/null; }
+          before=$(boot_id)
+          test -n "$before"
+          test "$(virland exec work -- uname -m </dev/null)" = aarch64
+          url=$(virland inspect work | jq -er .mcp)
+          run_mcp() {
+            for attempt in 1 2 3 4; do
+              if python3 guest/unkernel/computer-use/smoke.py "$@" --mcp-only; then return 0; fi
+              sleep 3
+            done
+            return 1
+          }
+          run_mcp --url "$url"
+          virland hibernate work
+          virland inspect work | jq -e '.state=="sleeping"'
+          run_mcp --url "${url%/mcp}/direct/mcp" --direct
+          test "$(boot_id)" = "$before"
+          echo "Boot ID preserved across resume"
+          grep -a 'clever-wasm: ' "$VIRLAND_STATE_DIR/instances/work/guest.log" | tail -n 8
