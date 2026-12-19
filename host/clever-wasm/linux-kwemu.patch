@@ -1,0 +1,696 @@
+diff --git a/jit/jit_host_x86_64.c b/jit/jit_host_x86_64.c
+index 441d18b..c2ede98 100644
+--- a/jit/jit_host_x86_64.c
++++ b/jit/jit_host_x86_64.c
+@@ -58,4 +58,13 @@ static int install_error;
+ static _Thread_local _Atomic(const CwJit *) running;
+
++static int code_pc(const CwJit *j, uintptr_t pc) {
++    if (pc - (uintptr_t)j->image->code < j->image->meta[CW_META_BYTES]) return 1;
++    for (uint32_t i = 0; i < j->guest_count; i++) {
++        uintptr_t start = __atomic_load_n(&j->guest[i].base, __ATOMIC_RELAXED);
++        if (pc - start < __atomic_load_n(&j->guest[i].bytes, __ATOMIC_RELAXED)) return 1;
++    }
++    return 0;
++}
++
+ static void guard_fault(int sig, siginfo_t *info, void *context) {
+     const CwJit *j = atomic_load_explicit(&running, memory_order_acquire);
+@@ -66,7 +75,6 @@ static void guard_fault(int sig, siginfo_t *info, void *context) {
+      * portion of this instance's reserved linear memory in either case. */
+     if (j && (info->si_code == SEGV_ACCERR || info->si_code == SEGV_MAPERR) &&
+-        (uintptr_t)regs[REG_RIP] - (uintptr_t)j->image->code < j->image->meta[CW_META_BYTES] &&
+         (uintptr_t)info->si_addr - (uintptr_t)j->mem < GUARD_BYTES &&
+-        (uintptr_t)info->si_addr - (uintptr_t)j->mem >= j->ctx->reserved[0]) {
++        (uintptr_t)info->si_addr - (uintptr_t)j->mem >= j->ctx->reserved[0] && code_pc(j, (uintptr_t)regs[REG_RIP])) {
+         regs[REG_RAX] = 4;
+         regs[REG_RIP] = (greg_t)(j->image->code + j->image->meta[CW_META_TRAP_EXIT]);
+@@ -183,4 +191,11 @@ static uint32_t h_fill(uint32_t d, uint32_t v, uint32_t n, CwJitCtx *ctx) {
+ #include "jit_host_types.h"
+
++unsigned cw_jit_x86_mode(void) {
++    if (!__builtin_cpu_supports("avx512f") || getenv("CW_JIT_NO_AVX512")) return CW_X86_AVX2;
++    if (!__builtin_cpu_supports("avx512vl") || !__builtin_cpu_supports("avx512bw") ||
++        !__builtin_cpu_supports("avx512dq") || getenv("CW_JIT_NO_AVX512VL")) return CW_X86_AVX512;
++    return CW_X86_AVX512VL;
++}
++
+ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const uint64_t *vm, uint64_t vm_words) {
+     /* Match the ARM64 reservation for large modules. Untouched pages
+@@ -202,9 +217,13 @@ int cw_jit_image_build(CwJitImage *img, const uint8_t *wasm, size_t len, const u
+     nohugepage(work, work_bytes);
+     fp_types(wasm, len, work + CW_JIT_TYPE_BASE, img->narrow);
+-    work[CW_JIT_AVX512] = __builtin_cpu_supports("avx512f") && !getenv("CW_JIT_NO_AVX512");
+-    work[CW_JIT_AVX512VL] = work[CW_JIT_AVX512] && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512bw") &&
+-                            __builtin_cpu_supports("avx512dq") && !getenv("CW_JIT_NO_AVX512VL");
++    unsigned mode = cw_jit_x86_mode();
++    work[CW_JIT_AVX512] = mode >= CW_X86_AVX512;
++    work[CW_JIT_AVX512VL] = mode == CW_X86_AVX512VL;
+     uint32_t rc = clever_wasm_jit_x86_64_compile(wasm, len, vm, vm_words, (uint8_t *)map, bytes, img->meta,
+                                                  CW_JIT_META_WORDS, work, CW_JIT_WORK_WORDS);
++    /* src/arm64_enc.clvr and src/x86_64_emit.clvr, pinned at v0.1.1. */
++    enum { JW_SLOW = 2097152u, X_TYPED_TABLE = JW_SLOW + CW_JIT_MAX_FUNCS + 512u + 2u };
++    _Static_assert(X_TYPED_TABLE < CW_JIT_WORK_WORDS, "x86 typed dispatch metadata");
++    img->typed_table = work[X_TYPED_TABLE];
+     munmap(work, work_bytes);
+     img->status = rc;
+diff --git a/jit/unkernel_host.c b/jit/unkernel_host.c
+index e20b7fe..3087a2b 100644
+--- a/jit/unkernel_host.c
++++ b/jit/unkernel_host.c
+@@ -12,6 +12,6 @@
+  *   SMP          jit/unkernel_smp.c: vCPU threads, futexes and Wasm atomics.
+  *
+- * Hosts: Apple Silicon macOS (with the kwemu host-JIT bridge), Linux AArch64 and Linux x86_64
+- * (kwemu interprets guest code there, as with --no-kwemu-jit). See docs/UNKERNEL.md.
++ * Hosts: Apple Silicon macOS, Linux AArch64 and Linux x86_64.
++ * Virland optionally enables the kwemu host-JIT bridge on Linux.
+  */
+ #if defined(__APPLE__)
+@@ -25,4 +25,9 @@
+ #elif defined(__aarch64__)
+ #include "arm64_jit.h"
++#include "unkernel_kwemu_jit.h"
++#if defined(__linux__)
++#include <asm/hwcap.h>
++#include <sys/auxv.h>
++#endif
+ #define CW_UNK_ARCH "ARM64"
+ #else
+@@ -30,6 +35,5 @@
+ #endif
+ #if defined(__APPLE__) && defined(__aarch64__)
+-#define CW_UNK_KWEMU_JIT 1
+-#include "unkernel_kwemu_jit.h"
++#define CW_UNK_DARWIN 1
+ #include "../desktop/wasmdroid_virgl.h"
+ #include <CommonCrypto/CommonDigest.h>
+@@ -39,5 +43,5 @@
+ #include <sys/mount.h>
+ #else
+-#define CW_UNK_KWEMU_JIT 0
++#define CW_UNK_DARWIN 0
+ #include <sys/random.h>
+ #include <sys/statfs.h>
+@@ -285,20 +289,20 @@ static void hex(const uint8_t *p, size_t n, char *out) {
+ }
+
+-#if !CW_UNK_KWEMU_JIT
+-/* No host JIT for guest code blocks on this host: kwemu interprets them. */
+-typedef struct KwJit { int unused; } KwJit;
+-static uint32_t kw_host_jit_caps(const KwJit *kw) { (void)kw; return 0; }
+-static int kw_host_jit_compile(KwJit *kw, uint64_t ptr, uint64_t len, uint32_t slot, uint32_t flags) {
+-    (void)kw; (void)ptr; (void)len; (void)slot; (void)flags;
+-    return -1;
+-}
+-static void kw_host_jit_free(KwJit *kw, uint32_t slot) { (void)kw; (void)slot; }
+-static void kw_jit_destroy(KwJit *kw, int report) {
+-    (void)kw;
+-    if (report) fprintf(stderr, "  kwemu JIT:      caps=0 (the host JIT bridge is Apple Silicon only)\n");
+-}
++#if defined(__x86_64__)
++#define KW_MAX_THUNKS 4096u
++typedef struct KwJit KwJit;
+ #endif
+
+-#if CW_UNK_KWEMU_JIT
++/* The branch targets in a cached kernel depend on bridge selection. */
++static int kw_requested(void) {
++#if defined(__linux__)
++    const char *flag = getenv("VIRLAND_LINUX_KWEMU_JIT");
++    return !flag || strcmp(flag, "0") != 0;
++#else
++    return 1;
++#endif
++}
++
++#if CW_UNK_DARWIN
+ #include "unkernel_arm64_sfi.c" /* here, so that every program built from this file has the mode */
+ #else
+@@ -589,5 +593,5 @@ static void parse_bundle(CacheHeader *h, const uint8_t *wasm, size_t len) {
+
+ /* ---- code file ---- */
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+ static void put_be32(uint8_t *p, uint32_t v) {
+     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+@@ -616,5 +620,5 @@ static uint8_t *code_signature(const uint8_t *code, size_t n, size_t *size) {
+ static int text_write(int fd, const uint8_t *code, size_t n) {
+     if (write_at(fd, code, n, 0)) return -1;
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+     size_t size = 0;
+     uint8_t *sig = code_signature(code, n, &size);
+@@ -635,5 +639,5 @@ static int text_attach(Module *m) {
+     if (m->text == MAP_FAILED) return -1;
+     if (getenv("CW_UNK_COPY_CODE")) return 0;
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+     fsignatures_t sig = {.fs_blob_start = (void *)(uintptr_t)n, .fs_blob_size = (size_t)st.st_size - n};
+     if (fcntl(m->text_fd, F_ADDFILESIGS_RETURN, &sig) == -1) return 0;
+@@ -647,27 +651,34 @@ static int text_attach(Module *m) {
+ }
+
++static int kw_signature(const CwJit *j, uint32_t f) {
++    uint64_t sig = j->vm[VM_FUNCS + 2 * f + 1];
++    if (((sig >> 16) & 65535) != 4 || sig >> 48 != 1) return 0;
++#if defined(__x86_64__)
++    /* Bits 1 and 2 mark FP results and arguments. Bits 24-31 mark narrow arguments. */
++    return !(j->image->meta[CW_META_FLAGS(f)] & 0xff000006u);
++#else
++    return !j->image->fp_params[f] && !j->image->fp_results[f];
++#endif
++}
++
+ /* Where kwemu may install code, the function table branches to a thunk that loads the
+  * target from the instance (jit/unkernel_kwemu_jit.h). Those are the table's functions with
+  * kwemu's block signature. `out` receives their indices, then the index by function. */
+ static uint32_t collect_thunks(const CwJit *j, uint32_t *out) {
+-#if CW_UNK_KWEMU_JIT
+     uint32_t n = 0, nfuncs = j->image->meta[CW_META_NFUNCS];
+     uint16_t *index_of = (uint16_t *)(void *)(out + KW_MAX_THUNKS);
+     for (uint64_t i = 0; i < j->vm[VM_TABLE_LEN]; i++) {
+         uint64_t f = j->vm[VM_TABLE + i];
+-        if (f >= nfuncs || index_of[f] || n == KW_MAX_THUNKS) continue;
+-        uint64_t sig = j->vm[VM_FUNCS + 2 * f + 1];
+-        if ((sig >> 16 & 65535) != 4 || sig >> 48 != 1 || j->image->fp_params[f] || j->image->fp_results[f]) continue;
++        if (f >= nfuncs || index_of[f] || n == KW_MAX_THUNKS || !kw_signature(j, (uint32_t)f)) continue;
+         out[n] = (uint32_t)f;
+         index_of[f] = (uint16_t)++n;
+     }
+     return n;
+-#else
+-    (void)j; (void)out;
+-    return 0;
+-#endif
+ }
+
+ #define THUNKS_BYTES ((4096u * 4u) + 2u * CW_JIT_MAX_FUNCS)
++#if defined(__x86_64__)
++#include "kwemu-x86_64.c"
++#endif
+
+ /* ---- cache directory ---- */
+@@ -749,11 +760,22 @@ static void wasm_digest(Module *m, int dir, const struct stat *st) {
+ }
+
+-/* Both the file name and the checked image header distinguish the ISA
+- * subset. A copied cache cannot enable SHA3 on a baseline AArch64 host. */
++/* Both the file name and the checked image header distinguish the kernel
++ * instruction set and dispatch layout. CacheHeader.arch holds 15 characters. */
+ static const char *cache_arch(void) {
++#define CACHE_ARCH(isa) (kw_requested() ? CW_UNK_ARCH isa "+kw" : CW_UNK_ARCH isa)
+ #if defined(__aarch64__)
+-    if (cw_jit_arm_features() & 1u) return CW_UNK_ARCH "+sha3";
++    int sha3 = cw_jit_arm_features() & 1u;
++#if defined(__linux__)
++    if (getauxval(AT_HWCAP) & HWCAP_ATOMICS) return sha3 ? CACHE_ARCH("+s3+lse") : CACHE_ARCH("+lse");
++#endif
++    if (sha3) return CACHE_ARCH("+s3");
++#else
++    switch (cw_jit_x86_mode()) {
++    case CW_X86_AVX512VL: return CACHE_ARCH("+512vl");
++    case CW_X86_AVX512: return CACHE_ARCH("+512");
++    }
+ #endif
+-    return CW_UNK_ARCH;
++    return CACHE_ARCH("");
++#undef CACHE_ARCH
+ }
+
+@@ -775,5 +797,5 @@ static int header_valid(const CacheHeader *h, const CacheHeader *want, uint64_t
+     return h->image_off + sizeof(CwJitImage) <= h->thunks_off && h->thunks_off + THUNKS_BYTES <= h->vm_off &&
+            h->vm_off + h->vm_bytes <= h->ram_off && h->ram_off + h->ram_bytes <= h->total &&
+-           h->text_bytes % ALIGN_FILE == 0 && h->text_bytes < CODE_MAP_BYTES && h->nimports <= MAX_IMPORTS;
++           h->text_bytes % ALIGN_FILE == 0 && h->text_bytes < CODE_MAP_BYTES && h->nthunks <= KW_MAX_THUNKS && h->nimports <= MAX_IMPORTS;
+ }
+
+@@ -870,5 +892,5 @@ static int cold_build(Module *m, int dir) {
+     img->code = NULL;
+     img->wasm_copy = NULL;
+-    h->nthunks = collect_thunks(&j, (uint32_t *)(void *)thunks);
++    h->nthunks = kw_requested() ? collect_thunks(&j, (uint32_t *)(void *)thunks) : 0;
+     size_t used = IMAGE_USED(img);
+     h->text_code = used;
+@@ -883,9 +905,10 @@ static int cold_build(Module *m, int dir) {
+     if (!code) { free(img); goto out; }
+     memcpy(code, j.image->code, used);
+-#if defined(__aarch64__)
++#if defined(__x86_64__)
++    if (h->nthunks && kw_patch_tables(img, code, used, (const uint32_t *)(const void *)thunks, h->nthunks))
++        h->nthunks = 0; /* Unknown dispatch layout: use the original kernel. */
++#else
+     uint32_t *w = (uint32_t *)(void *)code, at = (uint32_t)(align_up(used, 64) / 4);
+     at += us_native_atomics(w, at, &atomics, &img->meta[CW_META_ENTRY(0)], img->meta[CW_META_TRAP_EXIT]);
+-#endif
+-#if CW_UNK_KWEMU_JIT
+     for (uint32_t k = 0; k < h->nthunks; k++, at += 3) {
+         uint32_t from = img->meta[CW_META_FUNCTAB] + ((const uint32_t *)(const void *)thunks)[k];
+@@ -896,7 +919,4 @@ static int cold_build(Module *m, int dir) {
+     }
+ #endif
+-#if defined(__aarch64__)
+-    (void)at;
+-#endif
+
+     /* vmBuf words past the last one in use are zero and need no file space. */
+@@ -2654,5 +2674,5 @@ static int virtq_run(Vcpu *v, uint32_t index) {
+ }
+
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+ #include "../desktop/wasmdroid_machine.h"
+ #else /* 3D and what comes with it need macOS */
+@@ -3150,5 +3170,5 @@ static int snapshot_take(Vcpu *v, uint64_t free_map, uint64_t free_bits) {
+         s.free_bits = free_bits;
+     }
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+     mach_vm_address_t addr = 0;
+     vm_prot_t cur, max;
+@@ -3814,5 +3834,5 @@ static uint32_t host_call(void *ud, uint32_t func, const uint64_t *a, uint32_t n
+ static int map_code(const Module *m, Vcpu *v) {
+     const size_t n = m->h.text_bytes;
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+     /* One branch range: the shared kernel code, then this vCPU's own executable arena. */
+     uint8_t *p = mmap(NULL, CODE_MAP_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+@@ -3824,4 +3844,14 @@ static int map_code(const Module *m, Vcpu *v) {
+     pthread_jit_write_protect_np(1);
+     sys_icache_invalidate(p, n);
++#elif defined(__aarch64__)
++    /* Keep the private arena in A64 branch range of the shared kernel. */
++    uint8_t *p = mmap(NULL, m->h.nthunks ? CODE_MAP_BYTES : n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (p == MAP_FAILED) return -1;
++    v->code = p;
++    if (m->text_exec && mmap(p, n, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, m->text_fd, 0) != MAP_FAILED) return 0;
++    if (mprotect(p, n, PROT_READ | PROT_WRITE)) return -1;
++    memcpy(p, m->text, n);
++    __builtin___clear_cache((char *)p, (char *)p + n);
++    if (mprotect(p, n, PROT_READ | PROT_EXEC)) return -1;
+ #else
+     if (m->text_exec) {
+@@ -3840,7 +3870,6 @@ static int map_code(const Module *m, Vcpu *v) {
+
+ static size_t code_map_bytes(const Module *m) {
+-#if CW_UNK_KWEMU_JIT
+-    (void)m;
+-    return CODE_MAP_BYTES;
++#if defined(__aarch64__)
++    return m->h.nthunks ? CODE_MAP_BYTES : m->h.text_bytes;
+ #else
+     return m->h.text_bytes;
+@@ -3864,5 +3893,5 @@ static int map_ram(Sandbox *sb, CwJit *j, const Snapshot *snap) {
+         if (map_fixed(j->mem, n, snap->fd, snap->h.ram_off)) return -1;
+     } else {
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+         mach_vm_address_t addr = (mach_vm_address_t)j->mem;
+         vm_prot_t cur, max;
+@@ -3889,5 +3918,11 @@ static int vcpu_create(Sandbox *sb, uint32_t id, const Snapshot *snap, uint32_t
+     v->sb = sb;
+     v->id = id;
+-    if (cw_jit_init(j, VM_WORDS, id ? 0 : (uint64_t)sb->pages * WASM_PAGE)) return -1;
++    size_t words = VM_WORDS;
++#if defined(__x86_64__)
++    /* r15-relative targets follow the VM buffer, outside guest memory. */
++    if (h->nthunks) words += KW_MAX_THUNKS;
++#endif
++    if (cw_jit_init(j, words, id ? 0 : (uint64_t)sb->pages * WASM_PAGE)) return -1;
++    j->vm_words = j->ctx->vm_words = VM_WORDS;
+     /* Everything after the first pages of the block is a copy-on-write view of the file. */
+     if (read_at(m->fd, (uint8_t *)j->block + CW_JIT_CTX_WORDS * 8, head - CW_JIT_CTX_WORDS * 8,
+@@ -3914,18 +3949,32 @@ static int vcpu_create(Sandbox *sb, uint32_t id, const Snapshot *snap, uint32_t
+     j->image = v->image;
+     cw_jit_set_host_fn(j, host_call, v);
+-#if CW_UNK_KWEMU_JIT
+-    v->image->meta[CW_META_WORDS] = CODE_MAP_BYTES / 4; /* guard faults in kwemu's code are traps too */
+-    if (!(v->slots = malloc(KW_MAX_THUNKS * sizeof *v->slots))) return -1;
+-    for (uint32_t k = 0; k < h->nthunks; k++)
+-        v->slots[k] = (uint64_t)(uintptr_t)(v->code + 4ull * v->image->meta[CW_META_ENTRY(m->thunks[k])]);
+-    j->ctx->reserved[KW_CTX_SLOTS_WORD] = (uint64_t)(uintptr_t)v->slots;
+-    KwSlots table = {h->nthunks, (const uint16_t *)(const void *)(m->thunks + KW_MAX_THUNKS), v->slots};
+-    const char *mode = sb->o->exec_mode ? sb->o->exec_mode : getenv("CW_EXEC_MODE");
+-    const uint32_t sfi_bytes = mode && !strcmp(mode, "arm64-sfi") ? SFI_CODE_BYTES : 0;
+-    v->kw = kw_jit_create(j, sb->o->no_kwemu_jit, table, (uint32_t)(h->text_bytes / 4),
+-                          (uint32_t)((CODE_MAP_BYTES - sfi_bytes - h->text_bytes) / 4));
+-    if (!v->kw) return -1;
+-    if (sfi_bytes && !(v->sfi = sfi_create(j, table, (uint8_t *)v->code + CODE_MAP_BYTES - sfi_bytes))) return -1;
++    if (h->nthunks) {
++#if defined(__x86_64__)
++        v->kw = kw_x86_create(j, sb->o->no_kwemu_jit, m->thunks, h->nthunks);
++        if (!v->kw) return -1;
++        for (uint32_t i = 0; i < h->nimports; i++) {
++            if (h->imports[i] == IMP_ATOMIC) v->kw->atomic_import = i;
++        }
++#else
++        v->image->meta[CW_META_WORDS] = CODE_MAP_BYTES / 4; /* guard faults in kwemu's code are traps too */
++        if (!(v->slots = malloc(KW_MAX_THUNKS * sizeof *v->slots))) return -1;
++        for (uint32_t k = 0; k < h->nthunks; k++)
++            v->slots[k] = (uint64_t)(uintptr_t)(v->code + 4ull * v->image->meta[CW_META_ENTRY(m->thunks[k])]);
++        j->ctx->reserved[KW_CTX_SLOTS_WORD] = (uint64_t)(uintptr_t)v->slots;
++        KwSlots table = {h->nthunks, (const uint16_t *)(const void *)(m->thunks + KW_MAX_THUNKS), v->slots};
++#if defined(__APPLE__)
++        const char *mode = sb->o->exec_mode ? sb->o->exec_mode : getenv("CW_EXEC_MODE");
++        const uint32_t sfi_bytes = mode && !strcmp(mode, "arm64-sfi") ? SFI_CODE_BYTES : 0;
++#else
++        const uint32_t sfi_bytes = 0;
++#endif
++        v->kw = kw_jit_create(j, sb->o->no_kwemu_jit, table, (uint32_t)(h->text_bytes / 4),
++                              (uint32_t)((CODE_MAP_BYTES - sfi_bytes - h->text_bytes) / 4));
++        if (!v->kw) return -1;
++#if defined(__APPLE__)
++        if (sfi_bytes && !(v->sfi = sfi_create(j, table, (uint8_t *)v->code + CODE_MAP_BYTES - sfi_bytes))) return -1;
++#endif
+ #endif
++    }
+     if (entry == NO_FUNC || cw_jit_prepare(j, entry, &v->fn_entry) || cw_jit_prepare(j, h->f_fork, &v->fn_fork)) return -1;
+     return 0;
+@@ -4042,5 +4091,5 @@ static void sandbox_destroy(Sandbox *sb, int report) {
+
+ /* ---- profiler (--profile): where the vCPUs' time goes ---- */
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+ #define PROFILE_US 1000u /* between two samples of one vCPU */
+
+@@ -4667,5 +4716,5 @@ int main(int argc, char **argv) {
+             o.exec_mode = value;
+             if (strcmp(value, "wasm") && strcmp(value, "arm64-sfi")) { log_err("--exec-mode: wasm or arm64-sfi"); return 2; }
+-            if (!CW_UNK_KWEMU_JIT && strcmp(value, "wasm")) { log_err("--exec-mode arm64-sfi needs Apple Silicon"); return 2; }
++            if (!CW_UNK_DARWIN && strcmp(value, "wasm")) { log_err("--exec-mode arm64-sfi needs Apple Silicon"); return 2; }
+         }
+         else if (!strcmp(a, "--quiet")) quiet = 1;
+@@ -4680,7 +4729,7 @@ int main(int argc, char **argv) {
+         : nfork && (shell || save) ? "--fork runs --cmd; it takes no --shell or --snapshot"
+         : nfork && !o.cmd ? "--fork needs --cmd"
+-        : o.virgl && !CW_UNK_KWEMU_JIT ? "--virgl needs macOS on Apple silicon"
++        : o.virgl && !CW_UNK_DARWIN ? "--virgl needs macOS on Apple silicon"
+         : o.virgl && !o.display_w ? "--virgl needs --display"
+-        : import && (!save || !CW_UNK_KWEMU_JIT) ? "--import-kwsnap writes to --snapshot FILE, on macOS"
++        : import && (!save || !CW_UNK_DARWIN) ? "--import-kwsnap writes to --snapshot FILE, on macOS"
+         : execs.n && (shell || o.cmd || nfork || save) ? "--exec excludes --shell, --cmd, --fork and --snapshot"
+         : save && restore ? "--snapshot saves a machine that was booted, not restored"
+@@ -4703,5 +4752,5 @@ int main(int argc, char **argv) {
+     Module m;
+     if (module_open(&m, path, smp, cache_dir, no_cache)) return (int)EXIT_HOST;
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+     if (import) {
+         FILE *f = strcmp(import, "-") ? fopen(import, "rb") : stdin;
+@@ -4759,5 +4808,5 @@ int main(int argc, char **argv) {
+         return (int)EXIT_HOST;
+     }
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+     Profiler prof = {.sb = &sb};
+     if (profile) {
+@@ -4781,5 +4830,5 @@ int main(int argc, char **argv) {
+         if (!sb.exit_code) sb.exit_code = (uint32_t)execs.status;
+     }
+-#if CW_UNK_KWEMU_JIT
++#if CW_UNK_DARWIN
+     if (profile) {
+         __atomic_store_n(&prof.stop, 1, __ATOMIC_RELEASE);
+diff --git a/jit/unkernel_kwemu_jit.c b/jit/unkernel_kwemu_jit.c
+index 9cd2daa..7a043db 100644
+--- a/jit/unkernel_kwemu_jit.c
++++ b/jit/unkernel_kwemu_jit.c
+@@ -5,5 +5,13 @@
+  * x27 and x28 retain the outer JIT's memory and context throughout. */
+ #include "unkernel_kwemu_jit.h"
++#include <inttypes.h>
++#if defined(__linux__)
++#include <asm/hwcap.h>
++#include <sys/auxv.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#else
+ #include <libkern/OSCacheControl.h>
++#endif
+ #include <pthread.h>
+ #include <setjmp.h>
+@@ -50,4 +58,12 @@ typedef uint32_t U;
+ typedef uint64_t W;
+
++#if defined(__linux__)
++static W clock_gettime_nsec_np(clockid_t id) {
++    struct timespec ts;
++    clock_gettime(id, &ts);
++    return (W)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
++#endif
++
+ typedef struct {
+     U start, size;
+@@ -126,4 +142,5 @@ struct KwJit {
+     Compiler *compiler;
+     U caps, limit, nfree, live, peak;
++    U align_words;
+     U chain_first, chain_count, chain_type;
+     Range ranges[MAX_TABLE + 2];
+@@ -2305,4 +2322,19 @@ KwJit *kw_jit_create(CwJit *j, int disabled, KwSlots table, U arena_start, U are
+         meta[CW_META_FUNCTAB] + meta[CW_META_NFUNCS] > base)
+         return kw;
++    kw->align_words = 16;
++#if defined(__linux__)
++    /* Both tiers emit LSE atomics and Advanced SIMD instructions. */
++    const unsigned long required = HWCAP_ATOMICS | HWCAP_ASIMD | HWCAP_FP;
++    if ((getauxval(AT_HWCAP) & required) != required) return kw;
++    long page = sysconf(_SC_PAGESIZE);
++    if (page < 4096 || page > 65536 || (page & (page - 1)) || (base * 4u) % page || (end * 4u) % page) return kw;
++    kw->align_words = (U)page / 4;
++    /* A file-backed kernel can run even if the host forbids anonymous
++     * executable memory. In that case, advertise interpreter-only mode. */
++    U *probe = j->image->code + base;
++    if (mprotect(probe, page, PROT_READ | PROT_WRITE)) return kw;
++    int denied = mprotect(probe, page, PROT_READ | PROT_EXEC);
++    if (mprotect(probe, page, PROT_NONE) || denied) return kw;
++#endif
+     kw->limit = j->vm[TABLE_LEN];
+     kw->ranges[0] = (Range){base, end - base};
+@@ -2355,5 +2387,5 @@ static int install(Compiler *c, U slot) {
+     decode(c);
+     generate(c);
+-    U size = (c->n + 15) & ~15u;
++    U size = allocation_size(kw, c->n);
+     pthread_mutex_lock(&kw->lock);
+     if (setjmp(c->fail)) {
+@@ -2434,10 +2466,10 @@ void kw_jit_destroy(KwJit *kw, int report) {
+     if (report)
+         fprintf(stderr,
+-                "  kwemu JIT:      caps=%u, %llu compiled, %llu failures, %llu freed, %.2f ms, %.2f MiB "
++                "  kwemu JIT:      caps=%u, %" PRIu64 " compiled, %" PRIu64 " failures, %" PRIu64 " freed, %.2f ms, %.2f MiB "
+                 "emitted, %.2f MiB peak\n",
+                 kw->caps, kw->compiled, kw->failed, kw->freed, kw->ns / 1e6, kw->emitted / 262144.,
+                 kw->peak / 262144.);
+     if (report && (kw->optimized || kw->declined))
+-        fprintf(stderr, "  kwemu JIT tier 2: %llu optimized, %llu declined, %.2f ms on helper threads, %.2f MiB emitted\n", kw->optimized,
++        fprintf(stderr, "  kwemu JIT tier 2: %" PRIu64 " optimized, %" PRIu64 " declined, %.2f ms on helper threads, %.2f MiB emitted\n", kw->optimized,
+                 kw->declined, kw->opt_ns / 1e6, kw->opt_emitted / 262144.);
+     for (U i = 0; report && kw->declined && i < 4096; i++)
+diff --git a/jit/unkernel_kwemu_jit.h b/jit/unkernel_kwemu_jit.h
+index 120975b..82ccf12 100644
+--- a/jit/unkernel_kwemu_jit.h
++++ b/jit/unkernel_kwemu_jit.h
+@@ -24,6 +24,6 @@ typedef struct {
+
+ typedef struct KwJit KwJit;
+-/* `arena_start` and `arena_words` (32-bit words from image->code) delimit writable MAP_JIT
+- * memory that belongs to this instance alone, within branch range of the image. */
++/* `arena_start` and `arena_words` (32-bit words from image->code) delimit a private
++ * arena within branch range of the image. Linux reserves it page-aligned, PROT_NONE. */
+ KwJit *kw_jit_create(CwJit *jit, int disabled, KwSlots slots, uint32_t arena_start, uint32_t arena_words);
+ uint32_t kw_host_jit_caps(const KwJit *kw);
+diff --git a/jit/unkernel_kwemu_opt.c b/jit/unkernel_kwemu_opt.c
+index b890da2..35df569 100644
+--- a/jit/unkernel_kwemu_opt.c
++++ b/jit/unkernel_kwemu_opt.c
+@@ -4321,4 +4321,10 @@ static Opt *opt_new(void) {
+ }
+
++/* On Linux a helper may publish while the vCPU executes another block.
++ * No two live blocks may share a protection granule. */
++static U allocation_size(const KwJit *kw, U words) {
++    return (words + kw->align_words - 1) & ~(kw->align_words - 1);
++}
++
+ /* Put c->words into a free range; 0 if there is none. The caller holds kw->lock. */
+ static U allot(KwJit *kw, U size) {
+@@ -4355,8 +4361,22 @@ static void settle(Compiler *c, U entry) {
+         }
+     }
++#if defined(__linux__)
++    U size = allocation_size(c->kw, c->n);
++    U *dst = code + entry;
++    if (!mprotect(dst, size * 4, PROT_READ | PROT_WRITE)) {
++        memcpy(dst, c->words, c->n * 4);
++        __builtin___clear_cache((char *)dst, (char *)(dst + c->n));
++        if (!mprotect(dst, size * 4, PROT_READ | PROT_EXEC)) return;
++    }
++    /* The slot still points to its previous target. Decline this compile. */
++    mprotect(dst, size * 4, PROT_NONE);
++    release(c->kw, (Range){entry, size});
++    longjmp(c->fail, 1);
++#else
+     pthread_jit_write_protect_np(0);
+     memcpy(code + entry, c->words, c->n * 4);
+     pthread_jit_write_protect_np(1);
+     sys_icache_invalidate(code + entry, c->n * 4);
++#endif
+ }
+
+@@ -4384,5 +4404,5 @@ static void write_leave(Opt *o, KwJit *kw) {
+     emit(c, 0xd61f0200);
+     pthread_mutex_lock(&kw->lock);
+-    U entry = allot(kw, (c->n + 15) & ~15u);
++    U entry = allot(kw, allocation_size(kw, c->n));
+     if (entry && !setjmp(c->fail)) {
+         settle(c, entry);
+@@ -4412,5 +4432,5 @@ static void improve(Opt *o, Job *job) {
+     Slot *s = &kw->slots[job->slot];
+     if (!failed && s->id == job->id && s->range.size) {
+-        U size = (c->n + 15) & ~15u, entry = allot(kw, size);
++        U size = allocation_size(kw, c->n), entry = allot(kw, size);
+         if (entry && !setjmp(c->fail)) {
+             c->words[o->base_entry] |= disp(c, entry + o->base_entry, s->range.start, 26);
+@@ -4440,5 +4460,9 @@ static void *helper(void *arg) {
+     U me = (U)(uintptr_t)arg;
+     Opt *o = opt_new();
++#if defined(__linux__)
++    pthread_setname_np(pthread_self(), "kwemu optimizer");
++#else
+     pthread_setname_np("kwemu optimizer");
++#endif
+     pthread_mutex_lock(&helpers.lock);
+     for (;;) {
+@@ -4497,5 +4521,7 @@ static void start_helpers(void) {
+     pthread_attr_setstacksize(&attr, 64u << 20);
+     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++#if defined(__APPLE__)
+     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
++#endif
+     for (U i = 0; i < n && !helpers.off; i++) {
+         pthread_t t;
+diff --git a/jit/unkernel_smp.c b/jit/unkernel_smp.c
+index df3c84c..0717d8a 100644
+--- a/jit/unkernel_smp.c
++++ b/jit/unkernel_smp.c
+@@ -868,2 +868,49 @@ out:
+     return rc;
+ }
++
++#if defined(__x86_64__)
++/* The original region has one memory import, no function imports or calls,
++ * and type 0 is (i64 x 4) -> i64. Give the generated atomic wrappers the
++ * same host import ordinal as the kernel. No guest instruction can name
++ * the preceding placeholder imports. */
++int us_lower_region(const uint8_t *src, size_t n, uint32_t index, uint8_t **dst, size_t *len) {
++    static const char name[] = "wasm_driver_camera_frame";
++    if (index >= 256 || n < 8) return -1;
++    In in = {src + 8, src + n, 0};
++    Section s;
++    Out out = {0};
++    out_bytes(&out, src, 8);
++    int more;
++    while ((more = next_section(&in, &s)) > 0) {
++        if (s.id == 7) continue; /* the region's entry is now index + 1 */
++        if (s.id != 2) {
++            out_bytes(&out, s.start, (size_t)(s.end - s.start));
++            continue;
++        }
++        if (s.end == s.payload || s.payload[0] != 1) { free(out.p); return -1; }
++        Out imports = {0};
++        out_uleb(&imports, index + 2);
++        out_bytes(&imports, s.payload + 1, (size_t)(s.end - s.payload - 1));
++        for (uint32_t k = 0; k < index; ++k) out_bytes(&imports, "\0\0\0\0", 4);
++        out_byte(&imports, 0);
++        out_uleb(&imports, sizeof name - 1);
++        out_bytes(&imports, name, sizeof name - 1);
++        out_bytes(&imports, "\0\0", 2);
++        out_byte(&out, 2);
++        out_uleb(&out, imports.n);
++        out_bytes(&out, imports.p, imports.n);
++        out.bad |= imports.bad;
++        free(imports.p);
++    }
++    UsAtomics a;
++    char why[128];
++    if (more || out.bad || us_lower_atomics(&out.p, &out.n, &a, why, sizeof why) ||
++        a.import != index || a.first != index + 2 || !a.count) {
++        free(out.p);
++        return -1;
++    }
++    *dst = out.p;
++    *len = out.n;
++    return 0;
++}
++#endif
+diff --git a/jit/unkernel_smp.h b/jit/unkernel_smp.h
+index de0188d..d8fa901 100644
+--- a/jit/unkernel_smp.h
++++ b/jit/unkernel_smp.h
+@@ -47,4 +47,7 @@ int us_smp_kernel(const uint8_t *bundle, size_t len, uint8_t **out, size_t *out_
+ /* Replace *module (malloc'd) by its rewritten form. */
+ int us_lower_atomics(uint8_t **module, size_t *len, UsAtomics *atomics, char *why, size_t why_size);
++#if defined(__x86_64__)
++int us_lower_region(const uint8_t *src, size_t n, uint32_t index, uint8_t **dst, size_t *len);
++#endif
+ #if defined(__aarch64__)
+ #define US_NATIVE_WORDS 24u /* upper bound for each function */
+diff --git a/jit/x86_64_jit.h b/jit/x86_64_jit.h
+index c4a4394..013847e 100644
+--- a/jit/x86_64_jit.h
++++ b/jit/x86_64_jit.h
+@@ -34,4 +34,8 @@ extern "C" {
+ #define CW_JIT_DEFAULT_CODE_BYTES (16u * 1024u * 1024u) /* 16 MiB of x86_64 code */
+
++/* Both code generation and the persistent kernel cache use this choice. */
++enum { CW_X86_AVX2, CW_X86_AVX512, CW_X86_AVX512VL };
++unsigned cw_jit_x86_mode(void);
++
+ /* meta[] layout written by clever_wasm_jit_x86_64_compile */
+ #define CW_META_STATUS 0u
+@@ -96,4 +100,5 @@ typedef struct CwJitImage {
+     size_t code_bytes;
+     uint32_t meta[CW_JIT_META_WORDS];
++    uint32_t typed_table; /* optional second table for indirect calls */
+     uint64_t narrow[512]; /* i32/f32 slots by canonical type */
+     uint32_t status;      /* WASM_OK or the compile error */
+@@ -105,4 +110,9 @@ typedef struct CwJitImage {
+ } CwJitImage;
+
++typedef struct {
++    uintptr_t base;
++    size_t bytes;
++} CwGuestCode;
++
+ typedef struct CwJit {
+     uint64_t *block;      /* CwJitCtx followed by the interpreter vmBuf */
+@@ -116,4 +126,6 @@ typedef struct CwJit {
+     uint64_t mem_len;
+     const CwJitImage *image; /* NULL: interpreter only */
++    CwGuestCode *guest;
++    uint32_t guest_count;
+ } CwJit;
+
+diff --git a/tools/build_unkernel.sh b/tools/build_unkernel.sh
+index d8204c7..6cccf13 100755
+--- a/tools/build_unkernel.sh
++++ b/tools/build_unkernel.sh
+@@ -4,6 +4,6 @@
+ # Hosts (auto-detected):
+ #   Darwin/arm64   verified ARM64 JIT + fiber_arm64.S + kwemu host-JIT bridge
+-#   Linux/aarch64  verified ARM64 JIT + fiber_arm64.S (kwemu bridge: caps=0)
+-#   Linux/x86_64   verified x86_64 JIT + fiber_x86_64.S (kwemu bridge: caps=0), e.g. AMD Zen 5
++#   Linux/aarch64  verified ARM64 JIT + fiber_arm64.S + kwemu host-JIT bridge
++#   Linux/x86_64   verified x86_64 JIT + fiber_x86_64.S + kwemu memory32 bridge
+ # Environment:
+ #   CLEVER_BIN  CleverLang compiler; optional when the generated C already exists
+@@ -50,5 +50,6 @@ case $host in
+     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_smp.c -o "$o/jit/unkernel_smp.o"
+     "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_net.c -o "$o/jit/unkernel_net.o"
+-    objects=("$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o" "$o/jit/jit_cache.o"
++    "$cc" "${flags[@]}" -Wall -Wextra -Werror -c jit/unkernel_kwemu_jit.c -o "$o/jit/unkernel_kwemu_jit.o"
++    objects=("$o/jit/unkernel_kwemu_jit.o" "$o/jit/cw_interp.o" "$o/jit/cw_jit.o" "$o/jit/jit_host.o" "$o/jit/jit_cache.o"
+              "$o/jit/fiber_arm64.o" "$o/jit/unkernel_smp.o" "$o/jit/unkernel_net.o" "$o/jit/unkernel_host.o")
+     "$cc" "${flags[@]}" "${objects[@]}" -lm -pthread -Wl,-z,noexecstack -o "$o/unkernel_host"

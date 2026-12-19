@@ -59,6 +59,33 @@ let
     env.CPU_FLAGS = release.flags;
     dontConfigure = true;
   };
+  embedding = {
+    patches = [ ./unkernel.patch ] ++ lib.optional isLinux ./linux-kwemu.patch;
+    postPatch = ''
+      mv jit/unkernel_host.c jit/unkernel_driver.c
+      cp ${./runner.c} jit/unkernel_host.c
+    ''
+    + lib.optionalString (system == "x86_64-linux") ''
+      cp ${./kwemu-x86_64.c} jit/kwemu-x86_64.c
+    '';
+  };
+  # Release archives use these same pinned inputs, with the final compile
+  # and link outside the Nix store against the target machine's libc.
+  releaseSource = stdenvNoCC.mkDerivation (
+    build
+    // embedding
+    // {
+      pname = "virland-clever-wasm-source";
+      dontBuild = true;
+      dontFixup = true;
+      installPhase = ''
+        mkdir -p "$out"
+        cp -R LICENSE jit src desktop tools "$out/"
+        ln -s ${compiler}/bin/clever "$out/clever"
+        echo "$CPU_FLAGS" > "$out/cpu-flags"
+      '';
+    }
+  );
   # The generated JIT takes most of the build time. Reuse its objects when
   # iterating on the Virland device bridge, as supported by build_unkernel.sh.
   jit = clangStdenv.mkDerivation (
@@ -79,13 +106,10 @@ let
 in
 clangStdenv.mkDerivation (
   build
+  // embedding
   // {
     pname = "virland-clever-wasm";
-    patches = [ ./unkernel.patch ];
-    postPatch = ''
-      mv jit/unkernel_host.c jit/unkernel_driver.c
-      cp ${./runner.c} jit/unkernel_host.c
-    '';
+    passthru = { inherit releaseSource; };
     buildPhase = ''
       cp -pr ${jit} out
       chmod -R u+w out
@@ -96,7 +120,7 @@ clangStdenv.mkDerivation (
       install -Dm644 LICENSE "$out/share/licenses/clever-wasm/LICENSE"
     '';
     meta = {
-      description = "Experimental clever-wasm Unkernel host for Virland";
+      description = "Native clever-wasm Unkernel host for Virland";
       homepage = "https://github.com/cleverlang/clever-wasm";
       license = with lib.licenses; [
         asl20
@@ -104,5 +128,16 @@ clangStdenv.mkDerivation (
       ];
       platforms = builtins.attrNames releases;
     };
+  }
+  // lib.optionalAttrs (system == "x86_64-linux") {
+    doCheck = true;
+    checkPhase = ''
+      g=out/jit_x86_64
+      "$CC" -std=c11 -O2 $CPU_FLAGS -I"$g" -Ijit -Wall -Wextra -Werror \
+        ${./test-kwemu-x86_64.c} \
+        "$g"/{cw_interp,cw_jit_x86_64,jit_host_x86_64,jit_cache_x86_64,fiber_x86_64,unkernel_smp,unkernel_net}.o \
+        -lm -pthread -Wl,-z,noexecstack -o out/test-kwemu
+      out/test-kwemu
+    '';
   }
 )

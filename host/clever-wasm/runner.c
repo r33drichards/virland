@@ -3,6 +3,9 @@
 #define main unkernel_host_main
 #include "unkernel_driver.c"
 #undef main
+#if defined(__linux__) && defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 // The worker passes a duplex socket on fd 3, its instance lock on fd 4 and
 // the already validated, read-only image on fd 5. All supported hosts are LE.
@@ -85,6 +88,22 @@ static int store_memory(Sandbox *sb) {
 
 static void on_note(Sandbox *sb, int what, int error) {
     if (what != NOTE_SNAPSHOT) return;
+#if defined(__linux__)
+    if (!error && !sb->o->no_kwemu_jit) {
+        uint64_t compiled = 0, failed = 0;
+        double ms = 0;
+        for (uint32_t i = 0; i < sb->ncpus; i++) {
+            uint64_t ok, bad;
+            double elapsed;
+            kw_jit_stats(sb->cpu[i].kw, &ok, &bad, &elapsed);
+            compiled += ok;
+            failed += bad;
+            ms += elapsed;
+        }
+        fprintf(stderr, "clever-wasm: kwemu %llu compiled, %llu failed, %.1f ms\n",
+                (unsigned long long)compiled, (unsigned long long)failed, ms);
+    }
+#endif
     uint8_t ok = !error && !store_memory(sb);
     if (!ok) log_err("snapshot failed: %d", error ? error : errno);
     frame(&ok, 1, NULL, 0);
@@ -139,6 +158,18 @@ int main(int argc, char **argv) {
         !S_ISREG(image.st_mode) || kernel_size < 8 || kernel_size > (size_t)image.st_size ||
         (root_offset && (root_offset <= kernel_size || root_offset >= (uint64_t)image.st_size))) return 2;
 
+#if defined(__linux__) && defined(__x86_64__)
+    // The kernel compiler emits these instructions even with guest JIT off.
+    // Older Clang releases do not accept "lzcnt" in __builtin_cpu_supports.
+    unsigned eax, ebx, ecx, edx;
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi") ||
+        !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("popcnt") ||
+        !__get_cpuid(0x80000001, &eax, &ebx, &ecx, &edx) || !(ecx & bit_LZCNT)) {
+        log_err("the x86-64 kernel JIT requires AVX2, BMI1, BMI2, LZCNT and POPCNT. "
+                "Use --runtime node on this host.");
+        return EXIT_HOST;
+    }
+#endif
     us_thread_setup("main");
     Module m;
     if (module_open_size(&m, "/dev/fd/5", cpus > 1, cache, 0, kernel_size)) return EXIT_HOST;
@@ -152,6 +183,9 @@ int main(int argc, char **argv) {
                        .initrd = m.initrd, .initrd_len = m.initrd_len, .net = 1, .disks = disks,
                        .vsock_init = device_ready, .vsock_send = send_packet, .note = on_note,
                        .exec_mode = "wasm"};
+#if defined(__linux__)
+    opts.no_kwemu_jit = !kw_requested();
+#endif
     if (root_offset) {
         disks[opts.ndisks++] = (Disk){.fd = IMAGE_FD, .offset = root_offset,
             .size = (uint64_t)image.st_size - root_offset, .id = disk_identity(image)};
@@ -171,6 +205,11 @@ int main(int argc, char **argv) {
         log_err("cannot create machine: %s", strerror(errno));
         return EXIT_HOST;
     }
+#if defined(__linux__)
+    const char *mode = opts.no_kwemu_jit ? "interpreter" :
+        kw_host_jit_caps(sb.cpu[0].kw) ? "JIT" : "interpreter (JIT unavailable)";
+    fprintf(stderr, "clever-wasm: kwemu %s\n", mode);
+#endif
     pthread_t reader;
     if (pthread_create(&reader, NULL, receive, &sb)) return EXIT_HOST;
     if (*restore) device_ready(sb.vsock_cid, sb.vsock_rx_max);

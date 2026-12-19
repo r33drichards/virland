@@ -39,7 +39,7 @@ async function serveMcp() {
   const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { ListToolsRequestSchema, CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
-  const server = new Server({ name: 'virland', version: '0.3.0' }, { capabilities: { tools: {} } });
+  const server = new Server({ name: 'virland', version: '0.4.0' }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
     const [status, result] = await invoke(params.name, params.arguments ?? {}, signal);

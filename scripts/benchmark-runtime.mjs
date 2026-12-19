@@ -14,15 +14,20 @@ const { values } = parseArgs({ options: {
   'memory-mib': { type: 'string' },
   'wasm-image': { type: 'string' },
   serial: { type: 'boolean' },
+  kwemu: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } });
 if (values.help) {
-  console.log(`node scripts/benchmark-runtime.mjs [--runs N] [--serial] [--wasm-image FILE]
+  console.log(`node scripts/benchmark-runtime.mjs [--runs N] [--serial|--kwemu] [--wasm-image FILE]
                                    [--cpus N] [--memory-mib N]
 Compare Node and clever-wasm over five runs each. On ARM64, --serial adds
-single-threaded compilation. Defaults are 1 CPU and 256 MiB for BusyBox,
+single-threaded compilation. On Linux, --kwemu compares clever-wasm
+with guest JIT off and on. Defaults are 1 CPU and 256 MiB for BusyBox,
 or 2 CPUs and 2048 MiB with --wasm-image. JSON goes to stdout.`);
   process.exit(0);
+}
+if (values.kwemu && (values.serial || process.platform !== 'linux')) {
+  throw new Error('Run --kwemu on Linux without --serial');
 }
 const runs = Number(values.runs);
 if (!Number.isSafeInteger(runs) || runs < 1) throw new Error('Pass a positive --runs count');
@@ -39,6 +44,11 @@ async function sample(mode) {
   delete env.CW_JIT_THREADS;
   delete env.CW_JIT_FORCE_THREADS;
   if (mode === 'serial') env.CW_JIT_THREADS = '1';
+  if (values.kwemu) {
+    delete env.CW_KWEMU_JIT_CAPS;
+    delete env.CW_KWEMU_OPT;
+    env.VIRLAND_LINUX_KWEMU_JIT = mode === 'kwemu' ? '1' : '0';
+  }
   const runtime = mode === 'node' ? 'node' : 'clever-wasm';
   const call = async (verb, ...args) =>
     (await run(cli, [verb, 'bench', ...args], { env, timeout: 180_000 })).stdout.trim();
@@ -49,6 +59,19 @@ async function sample(mode) {
     const arch = await call('exec', '--', 'uname', '-m');
     const elapsed = performance.now() - start;
     assert.equal(arch, 'aarch64');
+    // The NixOS console accepts commands before its name service restarts.
+    // Keep that background work out of the guest CPU samples and checkpoint.
+    if (values.kwemu && image) {
+      await call('exec', '--', 'sh', '-ec',
+        'if [ -d /run/systemd/system ]; then systemctl is-system-running --wait || systemctl is-active --quiet multi-user.target; fi');
+    }
+    return Math.round(elapsed);
+  }
+  async function timed(expected, ...args) {
+    const start = performance.now();
+    const output = await call('exec', '--', ...args);
+    const elapsed = performance.now() - start;
+    assert.equal(output, String(expected));
     return Math.round(elapsed);
   }
   let created = false;
@@ -66,14 +89,27 @@ async function sample(mode) {
     const boot = await id();
     assert.match(boot, /^[0-9a-f-]{36}$/);
     assert.notEqual(boot, initialBoot);
+    const workload = {};
+    if (values.kwemu) {
+      const engine = mode === 'kwemu' ? 'JIT' : 'interpreter';
+      assert.ok((await log()).includes(`clever-wasm: kwemu ${engine}\n`), `Expected kwemu ${engine}`);
+      workload.awk = await timed(21_250, 'awk',
+        'BEGIN { for (i=1; i<=50000; i++) n=(n+i)%1000003; print n }');
+      workload.gzip = await timed(4 * 1024 * 1024, 'sh', '-ec',
+        'set -o pipefail; dd if=/dev/zero bs=65536 count=64 2>/dev/null | gzip -c | gunzip -c | wc -c');
+    }
     const before = performance.now();
     await call('hibernate');
     const save = Math.round(performance.now() - before);
     const resume = await wake();
     assert.equal(await id(), boot);
-    const result = { mode, cold, warm, save, resume };
+    const result = { mode, cold, warm, ...workload, save, resume };
     if (runtime === 'clever-wasm') {
-      const stats = [...(await log()).matchAll(/clever-wasm: (cold|warm) cache, ([\d.]+) ms open, ([\d.]+) ms compile, (\d+)\/(\d+) native/g)];
+      const output = await log();
+      if (mode === 'kwemu') {
+        assert.match(output, /clever-wasm: kwemu [1-9]\d* compiled, \d+ failed/);
+      }
+      const stats = [...output.matchAll(/clever-wasm: (cold|warm) cache, ([\d.]+) ms open, ([\d.]+) ms compile, (\d+)\/(\d+) native/g)];
       assert.deepEqual(stats.map(m => m[1]), ['cold', 'warm', 'warm']);
       assert.deepEqual(stats.slice(1).map(m => Number(m[3])), [0, 0]);
       result.compile = Number(stats[0][3]);
@@ -92,7 +128,7 @@ async function sample(mode) {
   }
 }
 
-const modes = ['node', 'clever-wasm'];
+const modes = values.kwemu ? ['interpreter', 'kwemu'] : ['node', 'clever-wasm'];
 if (values.serial) {
   if (process.arch === 'arm64') modes.push('serial');
   else console.error('Skipping --serial because the x86-64 JIT ignores CW_JIT_THREADS.');

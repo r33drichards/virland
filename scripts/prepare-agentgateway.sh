@@ -22,6 +22,14 @@ fi
 export CARGO_TARGET_DIR="$src/target"
 export CARGO_PROFILE_QUICK_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_QUICK_RELEASE_INCREMENTAL=false
 export CARGO_PROFILE_QUICK_RELEASE_STRIP=symbols
-cargo build --locked --profile quick-release -p agentgateway-app
+# Use the flake's compiler and vendored lockfile while linking against the
+# target host's system libraries. Release archives run without a Nix store.
+nix_cmd=(nix --extra-experimental-features 'nix-command flakes')
+"${nix_cmd[@]}" build --no-update-lock-file "$root#agentgateway.cargoDeps" -o "$build/cargo-vendor-dir"
+export CARGO_HOME="$build/.cargo"
+mkdir -p "$CARGO_HOME"
+install -m644 "$build/cargo-vendor-dir/.cargo/config.toml" "$CARGO_HOME/config.toml"
+"${nix_cmd[@]}" shell --no-update-lock-file "$root#agentgateway.rustToolchain" --command \
+    cargo build --frozen --profile quick-release -p agentgateway-app
 install -m755 "$CARGO_TARGET_DIR/quick-release/agentgateway" "$build/agentgateway"
 install -m644 LICENSE "$build/LICENSE-agentgateway"

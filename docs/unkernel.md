@@ -4,8 +4,10 @@ Virland runs the same AArch64 guest on x86-64 Linux, ARM64 Linux and Apple
 Silicon macOS. Both hosts can show a rootless Wayland desktop in the browser.
 macOS can also show each Wayland app in a native window.
 
-The default runtime is Node. Managed guests can also use the experimental
-[clever-wasm runtime](clever-wasm.md) with `--runtime clever-wasm`.
+New managed guests use the [clever-wasm runtime](clever-wasm.md).
+Choose `--runtime node` to use V8. Existing instances, snapshots and
+checkpoints keep their runtime. Older ones without a runtime field use Node.
+The standalone `scripts/start-unkernel.sh` launcher also uses Node.
 
 ## Install
 
@@ -18,12 +20,14 @@ The macOS flake bundles the guest. To build the image on either system, run
 the guest, including while hibernated.
 
 The source CLI is `scripts/virland`. It uses Node.js 24.20+ with JSPI and npm.
+For clever-wasm it builds the helper with Nix or uses the executable at
+`VIRLAND_CLEVER_WASM`. Binary archives and Nix packages include the helper.
 Linux needs util-linux and GNU coreutils (9.5+ for atomic in-place restore
 with `mv --exchange`). macOS needs the Xcode command-line tools. With a
 prebuilt image and no Nix, the launcher uses curl and patch to prepare the
 pinned desktop operations module. For runtime development, `create NAME --minimal`
-uses Unkernel's bundled BusyBox Linux with a writable `/data` disk. It needs
-neither Nix nor an external image. Its reserved MCP port forwards HTTP to
+uses Unkernel's bundled BusyBox Linux with a writable `/data` disk. Add
+`--runtime node` to run it from source without Nix or a helper. Its reserved MCP port forwards HTTP to
 guest port 8080, where you can run your own server.
 
 ## Registry images

@@ -23,8 +23,15 @@ node=$(node -p 'process.execPath')
 install -m755 "$node" "$prefix/lib/node"
 install -m755 build/agentgateway/agentgateway "$prefix/lib/agentgateway"
 install -m644 build/agentgateway/LICENSE-agentgateway "$prefix/lib/LICENSE-agentgateway"
+nix --extra-experimental-features 'nix-command flakes' build --no-update-lock-file \
+    .#clever-wasm.releaseSource -o "$stage/clever"
+CLEVER_BIN="$stage/clever/clever" JIT_OUT="$stage/out" CPU_FLAGS="$(cat "$stage/clever/cpu-flags")" \
+    CC=clang bash "$stage/clever/tools/build_unkernel.sh"
+install -m755 "$stage/out/unkernel_host" "$prefix/lib/virland-clever-wasm"
+install -m644 "$stage/clever/LICENSE" "$prefix/lib/LICENSE-clever-wasm"
 if [[ "$target" == darwin-arm64 ]]; then
     codesign --force --sign - "$prefix/lib/agentgateway"
+    codesign --force --sign - "$prefix/lib/virland-clever-wasm"
 fi
 license=$(dirname "$node")/../LICENSE
 if [[ -f "$license" ]]; then
@@ -33,6 +40,8 @@ else
     curl -fsSL --retry 3 "https://raw.githubusercontent.com/nodejs/node/$(node -v)/LICENSE" -o "$prefix/lib/LICENSE-node"
 fi
 cp README.md "$prefix/"
+mkdir "$prefix/docs"
+cp docs/clever-wasm.md docs/unkernel.md "$prefix/docs/"
 cp guest/unkernel/computer-use/LICENSE "$prefix/lib/LICENSE-computer-use"
 cp guest/unkernel/package{,-lock}.json "$runtime/"
 for file in guest/unkernel/*.mjs; do

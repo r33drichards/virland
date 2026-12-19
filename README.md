@@ -11,14 +11,19 @@ Download the archive for your host and `SHA256SUMS` from
 [GitHub Releases](https://github.com/r33drichards/virland/releases).
 Each archive built from this revision contains the CLI, MCP and HTTP servers,
 the pinned [Agentgateway fork](https://github.com/r33drichards/agentgateway/tree/7efefddd943d01bc74538cc9abf516e813caf4b9),
-Node runtime, dependencies and minimal Linux guest. Keep the extracted
-directory together.
+the clever-wasm host, Node.js, dependencies and a minimal Linux guest.
+Keep the extracted directory together. Neither Nix nor a compiler is needed
+to run a release.
 
 | Host | Archive |
 | --- | --- |
 | Linux x86-64 | `virland-linux-x64.tar.gz` |
 | Linux ARM64 | `virland-linux-arm64.tar.gz` |
 | macOS Apple Silicon | `virland-darwin-arm64.tar.gz` |
+
+New instances use [clever-wasm](docs/clever-wasm.md) by default. On x86-64
+Linux it requires AVX2, BMI1, BMI2, LZCNT and POPCNT. Choose
+`--runtime node` on older CPUs. Existing instances keep their saved runtime.
 
 For example, on x86-64 Linux with glibc, GNU coreutils and util-linux:
 
@@ -41,7 +46,9 @@ both Linux and macOS. Only the macOS Nix package bundles that image.
 
 ## Develop from a checkout
 
-With Node.js 24.20+ and npm, try a small Linux guest without building NixOS.
+With Node.js 24.20+, npm and Nix, try a small Linux guest without building NixOS.
+The launcher builds the native helper on first start. To try the minimal
+guest without Nix, add `--runtime node` to the create command.
 Linux needs util-linux (`flock`) and GNU coreutils. On macOS install the Xcode
 command-line tools.
 
@@ -59,22 +66,27 @@ The bundled BusyBox guest runs commands as root, persists files under
 `node --test scripts/test-hibernate.mjs` to exercise hibernation, HTTP and TCP
 wake-up with temporary guest services.
 
-### Try clever-wasm
+### Choose a runtime
 
-Node remains the default. For an experimental native Unkernel host, build
-the helper once and opt in per instance. The first boot compiles the kernel.
-Subsequent boots can reuse that code across instances.
+The default clever-wasm host compiles the kernel on first boot and reuses
+the code across instances. It supports 1–16 vCPUs and 32–4095 MiB of RAM.
+On Linux it also [compiles guest applications](docs/clever-wasm.md#guest-applications-on-linux)
+on supported CPUs. Start the listener with `VIRLAND_LINUX_KWEMU_JIT=0`
+to use the guest interpreter while keeping the kernel JIT.
+
+To switch an existing guest, wake it first if hibernated, then stop it.
+The writable disk works with either runtime. A memory checkpoint must
+resume with the runtime that saved it.
 
 ```sh
-mkdir -p build
-nix build .#clever-wasm -o build/clever-wasm
-scripts/virland create fast --runtime clever-wasm --minimal --cpus 2 --memory-mib 512
-scripts/virland start fast --on-demand
-scripts/virland exec fast -- uname -a
-scripts/virland stop fast
+scripts/virland update dev --runtime clever-wasm
+scripts/virland start dev
+scripts/virland exec dev -- uname -a
+scripts/virland stop dev
+scripts/virland update dev --runtime node
 ```
 
-For the CLI and helper together, use `nix build .#virlandWithClever`.
+For the CLI and helper together, use `nix build .#virland`.
 See [runtime comparisons and limitations](docs/clever-wasm.md) for the
 desktop guest, switching runtimes and reproducing the measurements.
 
@@ -82,13 +94,13 @@ desktop guest, switching runtimes and reproducing the measurements.
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
 On Linux, choose a published GHCR tag matching your Virland version (replace
-`v0.3.0` below). The Nix package includes the pull tools. From a checkout or binary archive,
+`v0.4.0` below). The Nix package includes the pull tools. From a checkout or binary archive,
 install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
 and have Bash and tar on PATH. Pulling a guest works without a Docker daemon.
 On macOS the Nix package bundles the guest, so you can omit `--image`.
 
 ```sh
-virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.3.0 --headless --idle-timeout 10m
+virland create work --image ghcr.io/r33drichards/virland/computer-use:v0.4.0 --headless --idle-timeout 10m
 virland start work --on-demand
 virland list
 ```
@@ -132,7 +144,7 @@ manage minimal guests, which have no built-in MCP server.
 
 Binary archives built from this revision and the Nix package include the
 gateway and Node dependencies. From a checkout, prepare them once with
-Node.js, npm, Git, rustup, a C/C++ toolchain, CMake and Perl.
+Node.js, npm, Git, Nix, a C/C++ toolchain, CMake and Perl.
 
 ```sh
 npm ci --prefix guest/unkernel --ignore-scripts
@@ -337,7 +349,8 @@ to check interface parity, the guest lifecycle and gateway discovery.
 
 ## Build and publish binaries
 
-Branches under `release/` run the three builds and tests without publishing.
+Branches under `release/` and pull requests changing the helper or release
+scripts run the builds and tests without publishing.
 Pushing any Git tag triggers [the release workflow](.github/workflows/release-binaries.yml).
 Native runners build and unpack each archive, exercise all three commands,
 and test guest discovery, task routing and the guest lifecycle. Once all
@@ -345,10 +358,11 @@ targets pass, the workflow creates or updates the GitHub Release for that
 tag with the archives and SHA-256 checksums. Rerunning a tag replaces
 matching release assets.
 
-To reproduce a build locally, install Node.js 24.22.3 with npm, Git, rustup,
-a C/C++ toolchain, CMake, Perl, OpenSSL, curl, patch and tar. The build script prepares
-Agentgateway. On macOS install the Xcode command-line tools for Swift.
-Run these commands from the repository root:
+To reproduce a build locally, install Node.js 24.22.3 with npm, Git, Nix,
+Clang, a C++ toolchain, CMake, Perl, OpenSSL, curl, patch and tar. Nix supplies
+the pinned Rust toolchain, vendored dependencies and CleverLang compiler.
+The binaries link against host libraries. On macOS install the Xcode
+command-line tools for Swift. Run these commands from the repository root.
 
 ```sh
 scripts/build-release.sh

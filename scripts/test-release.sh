@@ -8,7 +8,20 @@ tar -xzf "build/release/$name.tar.gz" -C "$stage"
 diff -r guest/unkernel/public "$stage/$name/lib/virland/public"
 export VIRLAND_CLI="$stage/$name/bin/virland"
 export VIRLAND_STATE_DIR="$stage/state"
-unset VIRLAND_AGENTGATEWAY
+unset VIRLAND_AGENTGATEWAY VIRLAND_CLEVER_WASM VIRLAND_TEST_RUNTIME VIRLAND_LINUX_KWEMU_JIT
+test -x "$stage/$name/lib/virland-clever-wasm"
+test -s "$stage/$name/lib/LICENSE-clever-wasm"
+for executable in agentgateway virland-clever-wasm; do
+    if [[ "$name" == virland-linux-* ]]; then
+        deps=$(ldd "$stage/$name/lib/$executable")
+    else
+        deps=$(otool -L "$stage/$name/lib/$executable")
+    fi
+    if [[ "$deps" == *'/nix/store/'* || "$deps" == *'not found'* ]]; then
+        echo "Non-portable dependencies for $executable: $deps" >&2
+        exit 1
+    fi
+done
 "$VIRLAND_CLI" list --json
 "$stage/$name/lib/node" --input-type=module <<'JS'
 import assert from 'node:assert/strict';
@@ -45,6 +58,7 @@ try {
   await client.connect(new StdioClientTransport({ command: cli + '-mcp', env: { VIRLAND_STATE_DIR: env.VIRLAND_STATE_DIR } }));
   const result = await client.callTool({ name: 'inspect', arguments: { name: 'smoke' } });
   assert.equal(result.structuredContent.result.name, 'smoke');
+  assert.equal(result.structuredContent.result.runtime, 'clever-wasm');
 } finally {
   server.kill();
   await client.close();
@@ -52,4 +66,6 @@ try {
 JS
 "$VIRLAND_CLI" inspect smoke
 "$stage/$name/lib/node" --test scripts/test-gateway.mjs
-node --test scripts/test-hibernate.mjs
+"$stage/$name/lib/node" --test scripts/test-hibernate.mjs
+VIRLAND_TEST_RUNTIME=node "$stage/$name/lib/node" --test scripts/test-hibernate.mjs
+VIRLAND_TEST_RUNTIME=clever-wasm "$stage/$name/lib/node" --test scripts/test-clever-wasm.mjs

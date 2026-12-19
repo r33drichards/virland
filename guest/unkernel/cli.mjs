@@ -14,7 +14,7 @@ import { connectControl, controlSocket, messages, sendMessage } from './control.
 import { dataLockFile, diskTools, spawnDetached, withFlock } from './host.mjs';
 import { pullGuestImage } from './registry.mjs';
 import { checkGuestImage } from './image.mjs';
-import { bootImageFile, dataDiskFile, defaults, hostPorts, linuxHost as linux, parseOptions, sleepDirectory } from './options.mjs';
+import { bootImageFile, dataDiskFile, defaults, hostPorts, linuxHost as linux, nodeDefaults, parseOptions, sleepDirectory } from './options.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const build = join(repo, 'build/unkernel');
@@ -52,7 +52,7 @@ function snapshotPath(name, label) {
 async function loadConfig(name, missingOk = false) {
   try {
     const config = JSON.parse(await readFile(join(instancePath(name), 'config.json'), 'utf8'));
-    return { ...defaults, ...config, name, ...(linux ? { headless: true } : {}) };
+    return { ...nodeDefaults, ...config, name, ...(linux ? { headless: true } : {}) };
   } catch (error) {
     if (missingOk && error.code === 'ENOENT') return null;
     if (error.code === 'ENOENT') throw new Error(`No instance named "${name}"`);
@@ -314,7 +314,7 @@ async function restoreSnapshot(name, label, input, guestArgs) {
       if (await controlRequest(target, 'status')) throw new Error(`Stop "${target}" before restoring a disk snapshot`);
     }
     const base = {
-      ...defaults, ...snapshot.config, ...(linux ? { headless: true } : {}), name: target,
+      ...nodeDefaults, ...snapshot.config, ...(linux ? { headless: true } : {}), name: target,
       ...(fork ? { mcpPort: undefined, webPort: 0, forwards: [] } : {}),
     };
     const config = await choosePorts(parseOptions(guestArgs, base));
@@ -391,10 +391,6 @@ async function start(name, onDemand) {
     for (const port of hostPorts(config)) {
       if (!await portAvailable(port)) throw new Error(`Host port ${port} is already in use`);
     }
-    if (config.runtime === 'clever-wasm') {
-      const { checkCleverHost } = await import('./clever.mjs');
-      await checkCleverHost();
-    }
     const restoring = hasCheckpoint(name);
     let image = restoring
       ? await readFile(join(instancePath(name), bootImageFile), 'utf8')
@@ -403,10 +399,14 @@ async function start(name, onDemand) {
       const buildProcess = spawn(prepareScript, [config.minimal ? '--prepare-minimal' : '--prepare'], {
         cwd: repo,
         stdio: 'inherit',
-        env: { ...process.env, VIRLAND_GUEST_IMAGE: image },
+        env: { ...process.env, VIRLAND_GUEST_IMAGE: image, VIRLAND_PREPARE_RUNTIME: config.runtime },
       });
       const [code] = await once(buildProcess, 'exit');
       if (code !== 0) throw new Error('Could not prepare the Virland host and guest image');
+    }
+    if (config.runtime === 'clever-wasm') {
+      const { checkCleverHost } = await import('./clever.mjs');
+      await checkCleverHost();
     }
     if (config.minimal && !config.wasmImage && !restoring) {
       image = fileURLToPath(import.meta.resolve('unkernel/unkernel.wasm'));

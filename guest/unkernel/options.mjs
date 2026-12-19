@@ -12,9 +12,12 @@ export const defaults = {
   desktop: false,
   headless: linuxHost,
   minimal: false,
-  runtime: 'node',
+  runtime: 'clever-wasm',
   idleTimeoutMs: 0,
 };
+
+// Guests saved before runtime selection and the standalone launcher use V8.
+export const nodeDefaults = { ...defaults, runtime: 'node' };
 
 function positiveInteger(value, label) {
   const number = Number(value);

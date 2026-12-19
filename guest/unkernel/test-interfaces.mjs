@@ -85,6 +85,7 @@ test('HTTP, MCP and CLI manage the same registry', async t => {
   t.after(() => client.close());
   assert.deepEqual((await client.listTools()).tools, discovery.tools);
   const call = (name, args) => client.callTool({ name, arguments: args });
+  assert.equal((await call('inspect', { name: 'dev' })).structuredContent.result.runtime, 'clever-wasm');
   assert.equal((await call('inspect', { name: '../dev' })).isError, true);
   assert.equal((await call('inspect', { name: 'missing' })).isError, true);
   const resources = (await call('host_resources', {})).structuredContent.result;
