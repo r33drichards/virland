@@ -4,6 +4,10 @@
   buildNpmPackage,
   importNpmLock,
   makeBinaryWrapper,
+  fetchurl,
+  linkFarm,
+  python3,
+  runCommand,
   nodejs_24,
   coreutils,
   bash,
@@ -19,6 +23,22 @@
 
 let
   runtime = ../guest/unkernel;
+  # Keep foreign ELF files in a separate output so host fixups never
+  # rewrite the guest loader, its libraries or the upstream executables.
+  streaming = runtime + "/moonlight";
+  sources = builtins.fromJSON (builtins.readFile (streaming + "/sources.json"));
+  downloads = linkFarm "moonlight-downloads" (lib.mapAttrsToList (name: item: {
+    inherit name;
+    path = fetchurl {
+      name = "virland-${name}";
+      inherit (item) sha256;
+      urls = [ item.url ] ++ lib.optional (item ? snapshot)
+        "https://snapshot.debian.org/file/${item.snapshot}";
+    };
+  }) sources);
+  moonlight = runCommand "virland-moonlight" { } ''
+    ${python3}/bin/python3 ${streaming}/build.py --inputs ${downloads} --out "$out"
+  '';
   hostArgs =
     if stdenv.hostPlatform.isLinux then
       [ "--set" "VIRLAND_INSTALLED" "1" "--prefix" "PATH" ":" (lib.makeBinPath [ coreutils util-linux ]) ]
@@ -55,8 +75,7 @@ buildNpmPackage {
       (runtime + "/options.mjs")
       (runtime + "/registry.mjs")
       (runtime + "/web-server.mjs")
-      (runtime + "/web-stream.mjs")
-      (runtime + "/public")
+      (runtime + "/moonlight.mjs")
       (runtime + "/package.json")
       (runtime + "/package-lock.json")
     ];
@@ -72,7 +91,8 @@ buildNpmPackage {
     runHook preInstall
     runtime="$out/lib/virland"
     mkdir -p "$runtime" "$out/bin"
-    cp -R *.mjs node_modules public "$runtime/"
+    cp -R *.mjs node_modules "$runtime/"
+    ln -s ${moonlight} "$runtime/node_modules/.virland-moonlight"
     ln -s ${cleverHost}/bin/virland-clever-wasm "$out/lib/virland-clever-wasm"
     ln -s ${agentgateway}/bin/agentgateway "$out/lib/agentgateway"
     ln -s ${desktopOperations}/desktop.mjs "$runtime/node_modules/.virland-desktop.mjs"

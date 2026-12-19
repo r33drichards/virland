@@ -3,6 +3,10 @@ export const bootImageFile = 'boot-image';
 
 export const sleepDirectory = 'hibernate';
 export const linuxHost = process.platform === 'linux';
+export const moonlightPort = 18883;
+// Moonlight Web and Sunshine's HTTP, HTTPS, configuration and RTSP
+// listeners belong to the guest. Never publish them as generic forwards.
+const streamingPorts = new Set([moonlightPort, 47984, 47989, 47990, 48010]);
 export const defaults = {
   mcpPort: 18081,
   webPort: 0,
@@ -56,6 +60,7 @@ export function hostPorts(options) {
 export function parseOptions(args, base = defaults) {
   const options = { ...base };
   let replaceForwards = true;
+  let rootless = false;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     switch (flag) {
@@ -98,6 +103,7 @@ export function parseOptions(args, base = defaults) {
       case '--desktop':
       case '--rootless':
         options.desktop = flag === '--desktop';
+        rootless = !options.desktop;
         break;
       case '--headless':
       case '--gui':
@@ -114,8 +120,12 @@ export function parseOptions(args, base = defaults) {
   }
   if (options.minimal && (options.desktop || !options.headless)) throw new Error('The minimal guest is headless only');
   if (linuxHost && !options.headless) throw new Error('Linux hosts require --headless');
-  if (options.webPort && (options.minimal || options.desktop)) {
-    throw new Error('--web-port requires a full rootless guest and cannot be used with --minimal or --desktop');
+  if (options.webPort) {
+    if (options.minimal || rootless) throw new Error('--web-port streams XFCE and cannot be used with --minimal or --rootless');
+    if (options.forwards.some(([, guest]) => streamingPorts.has(guest))) {
+      throw new Error('Cannot forward a private Sunshine or Moonlight Web port while streaming');
+    }
+    options.desktop = true;
   }
   const ports = hostPorts(options);
   if (new Set(ports).size !== ports.length) throw new Error('Each host port must be unique');

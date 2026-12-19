@@ -147,8 +147,17 @@ function requireCold(name) {
   if (hasCheckpoint(name)) throw new Error(`Resume "${name}" with start and shut it down with stop first. Its disk belongs to a hibernated VM`);
 }
 
+// Keep the configured web port reserved even while an old rootless
+// checkpoint must resume without streaming. Switch to XFCE on cold boot.
+function runtimeConfig(config, live) {
+  if (!config.webPort || config.desktop) return config;
+  if (live?.options) return { ...config, desktop: live.options.desktop, webPort: live.options.webPort };
+  return hasCheckpoint(config.name) ? { ...config, webPort: 0 } : { ...config, desktop: true };
+}
+
 async function inspect(config) {
   const live = await controlRequest(config.name, 'status');
+  config = runtimeConfig(config, live);
   return {
     ...config,
     state: live?.phase ?? (hasCheckpoint(config.name) ? 'hibernated' : 'stopped'),
@@ -384,8 +393,9 @@ async function startProcess(config, image, onDemand) {
 
 async function start(name, onDemand) {
   const config = await withRegistryLock(async () => {
-    const config = await loadConfig(name);
+    const stored = await loadConfig(name);
     const current = await controlRequest(name, 'status');
+    const config = runtimeConfig(stored, current);
     if (current?.phase === 'stopping') throw new Error(`"${name}" is shutting down`);
     if (current) return config;
     for (const port of hostPorts(config)) {
@@ -396,7 +406,8 @@ async function start(name, onDemand) {
       ? await readFile(join(instancePath(name), bootImageFile), 'utf8')
       : config.wasmImage ?? guestImage;
     if (!installed) {
-      const buildProcess = spawn(prepareScript, [config.minimal ? '--prepare-minimal' : '--prepare'], {
+      const prepare = config.minimal ? '--prepare-minimal' : config.webPort ? '--prepare-web' : '--prepare';
+      const buildProcess = spawn(prepareScript, [prepare], {
         cwd: repo,
         stdio: 'inherit',
         env: { ...process.env, VIRLAND_GUEST_IMAGE: image, VIRLAND_PREPARE_RUNTIME: config.runtime },

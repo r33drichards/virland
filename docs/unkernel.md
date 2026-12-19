@@ -1,7 +1,7 @@
 # NixOS with Unkernel
 
 Virland runs the same AArch64 guest on x86-64 Linux, ARM64 Linux and Apple
-Silicon macOS. Both hosts can show a rootless Wayland desktop in the browser.
+Silicon macOS. Both hosts can stream XFCE to Moonlight Web in the browser.
 macOS can also show each Wayland app in a native window.
 
 New managed guests use the [clever-wasm runtime](clever-wasm.md).
@@ -55,52 +55,71 @@ update with the tag again. A failed pull leaves the previous settings intact.
 Run `node --test scripts/test-registry.mjs` to exercise pulls against a
 temporary local registry with crane.
 
-## Browser desktop and individual tabs
+## Moonlight Web desktop
 
-Enable `--web-port` for a managed, full rootless guest. On Linux, add `--image REF` or
-`--wasm-image /path/to/computer-use.wasm` on create if the image is not
-already configured.
+Release archives and the Nix package contain Sunshine, Moonlight Web,
+their ARM64 Linux libraries and the browser client. Supply a full
+Computer Use guest as usual. The streaming tools work with the existing
+v0.3.0 guest. No container runtime or host display server is needed.
 
 ```sh
-virland create desk --rootless --headless --web-port 18082 --idle-timeout 10m
+virland create desk --wasm-image /path/to/computer-use.wasm --headless --web-port 18082 --idle-timeout 10m
 virland start desk --on-demand
 virland list
 ```
 
-Open [the desktop](http://127.0.0.1:18082/desktop). The first connection
-boots or resumes the guest. The browser draws the desktop and window frames.
-`--headless` suppresses native Mac windows and leaves the browser available.
-The separate `--desktop` mode runs XFCE inside one Xwayland window and cannot
-be combined with `--web-port`. Minimal guests have no Wayland session.
+Open [the desktop](http://127.0.0.1:18082/desktop) in a browser with
+H.264 WebCodecs support, such as current Chrome or Edge. Opening the page
+wakes the guest and pairs Moonlight Web with Sunshine automatically.
+Allow time for the first boot and software encoder initialization.
+Use the Moonlight sidebar for fullscreen, keyboard controls and statistics.
+Only one viewer can connect per instance. Close its tab before connecting
+from another device. Refresh the page to start a new session after disconnect.
 
-- Use **Applications** or the dock icons to launch a terminal or Chromium.
-  Other apps launched with `virland open desk PROGRAM` also appear here.
-- Drag a title bar to move a window or its lower-right corner to resize it.
-  Double-click the title bar to maximize or restore. Click a window in the
-  dock to switch to it or minimize it.
-- Click **Open in new tab** on a title bar to see the same window by itself.
-  The URL is `/windows/ID` with the ID from `virland windows desk`. IDs belong
-  to the current session. Popups and menus travel with the window.
-- The visible standalone tab controls the guest window size. The desktop
-  scales its view until the tab is hidden or closed. Closing a browser tab
-  keeps the app running. The **Close window** button asks the app to quit
-  that window in every view.
-- Click a window to send it keyboard and pointer input. In the terminal,
-  drag to select text even when a program like Codex handles the mouse.
-  Clicks and scrolling still go to the program.
-- Use Ctrl+C and Ctrl+V for plain text (Ctrl+Shift+C and Ctrl+Shift+V in
-  foot), or Command+C and Command+V on a Mac. If the browser blocks the
-  clipboard write, follow the prompt to press Copy a second time.
-  Desktop automation and browser views share input focus on each display.
+For a remote host, use a private tunnel such as
+`ssh -N -L 127.0.0.1:18082:127.0.0.1:18082 user@host` and open the same
+loopback URL locally. Keep the listener private. Anyone with access to
+it can control the guest without a login. The supervisor checks Host
+and WebSocket Origin and exposes only the client assets, two read-only
+bootstrap endpoints and the stream. The services bind to the guest's
+loopback interface. While streaming is enabled, Virland reserves guest
+TCP ports 18883, 47984, 47989, 47990 and 48010 against generic forwarding.
+Native Moonlight apps cannot reach this private Sunshine endpoint.
 
-The viewer is off by default. Use `virland update desk --web-port 18082`
-on a stopped instance to enable it, or use `--web-port 0` to disable it.
-`virland inspect desk` reports the URL in `web`. A snapshot restored with
-`--as` starts with the viewer disabled unless you specify another port.
+The browser shows one XFCE desktop at 1280×800. It requests 15 fps at
+5 Mbps using software H.264. Actual frame rate depends on host CPU and
+guest load. Keyboard, mouse and scrolling use the guest seat.
+There is no guest audio, gamepad forwarding, host clipboard sync or
+individual window pop-out. The detached Wayland display stays private.
+The full desktop uses the X11 version of `desktop_execute`.
 
-The server listens on `127.0.0.1` and checks the browser origin. There is
-no login. Any local user or program with access to this listener can control
-the guest, including windows on the detached display. Keep the port private.
+### Migrating an existing instance
+
+On a stopped instance use `virland update desk --desktop --web-port 18082`.
+A nonzero web port implies `--desktop` and conflicts with explicit
+`--rootless` or `--minimal`. Old rootless browser instances switch to
+XFCE on cold boot. Resume and stop any old rootless hibernation first.
+Web streaming is disabled for that resume. Use
+`virland update desk --web-port 0 --rootless` to return to a rootless
+guest without browser access. A snapshot fork starts with the web port
+disabled unless a new one is specified.
+
+If the page returns 503, check `guest.log` under the directory reported by
+`virland inspect desk`. Check that the full guest has started XFCE and the
+guest ports listed above are free. A viewer keeps the guest awake. Closing
+it stops the streaming processes and discards the temporary pairing. An
+unconnected page times out after 90 seconds of inactivity.
+
+### Building the streaming bundle
+
+From a checkout the first web-enabled start runs
+`python3 guest/unkernel/moonlight/build.py` automatically. Python 3.9+
+with lzma support and curl are build dependencies. To prepare for offline
+use, run the same command ahead of time. It verifies SHA-256 hashes and
+caches the bundle under `build/moonlight`. Release builds copy it into
+`lib/virland/node_modules/.virland-moonlight`. Nix builds supply the
+same pinned inputs through the Nix store. See the
+[streaming source and license notes](../guest/unkernel/moonlight/SOURCES.md).
 
 ## Hibernate and wake on demand
 
@@ -140,7 +159,7 @@ hours (`30s`, `10m`, `1h`), or `0` to disable. The timer starts after the last
 command, HTTP response or forwarded TCP connection ends. Idle HTTP keep-alive
 sockets do not count. An open streaming response (including an SSE subscription),
 an interactive shell, a browser viewer, or a long-lived TCP connection keeps
-the VM awake. Hidden browser tabs pause pixel updates but keep their connections.
+the VM awake. A background tab can keep a stream connected.
 Close all viewer tabs before running `virland hibernate`.
 Attached macOS windows defer automatic sleep. Use `--headless` for unattended
 instances. Background tasks inside the guest can be frozen even when they
@@ -383,7 +402,7 @@ window. Call `getWindows` through `run_js` for the same window IDs used by
 the CLI, then pass `windowId` to select one. Omitting it selects the focused
 guest window. Screenshots and input share window-relative coordinates.
 Detached windows remain available to the tool, and the automation pointer
-appears in screenshots, browser views and attached Mac windows.
+appears in screenshots and attached Mac windows.
 
 ```js
 await mcp.callTool("browser", "desktop_execute", {
@@ -412,11 +431,11 @@ desktop automation available while XFCE starts detached.
 
 ```text
 Managed NixOS guest (Unkernel)                  Host
-foot / Chromium -> Wayland -> wlandr --vsock--> wland viewer in Node
-                                                -> surface updates -> browser tabs
-                                                -> per-window RGBA -> macOS NSWindow
-                 Wayland input <----- wland <----- browser / AppKit events
-
+XFCE -> Xwayland -> Sunshine <-> Moonlight Web
+          ^ XTest                      |         Virland browser endpoint
+          |                            +--vsock--> HTTP + WebSocket
+          +-- Sunshine input
+Wayland apps -> wlandr ------------------vsock--> wland viewer -> macOS windows
 systemd -> Computer Use MCP :8080 <--- vsock <--- 127.0.0.1:18081
 ```
 
@@ -431,8 +450,7 @@ and 3 GiB of memory. Its DNS forwarder is `10.0.2.3`.
 
 **Windows.** A guest systemd service starts the wland relay, the graphical
 session, and the MCP-JS gateway. In rootless mode, foot and Chromium connect
-as Wayland clients. Chromium uses the compositor's frame, so its window
-controls come from the browser shell or AppKit. Managed instances run
+as Wayland clients. AppKit provides the native window controls. Managed instances run
 `wlandr --profile session`.
 The relay owns the client connections and sends window state and pixels to
 the Node viewer over vsock. After a restore it replays the scene to the new
@@ -457,14 +475,16 @@ and MCP session state under `/var/lib/computer-use`. The systemd services see
 that directory at `/data`. The host locks the disk while the guest is running.
 Installing an updated flake reuses the disk when you next start the instance.
 
-**Rendering.** Session mode copies pixels between the guest and the viewer.
-The browser receives a full copy of each subscribed Wayland surface on
-connection, followed by changed rectangles over a binary WebSocket. The page
-stacks one canvas per surface. If a viewer misses an update while its socket
-is full, the next update replaces that surface from the headless viewer's
-current pixels. The Mac path composites full RGBA windows for the AppKit pipe.
-The unmanaged launcher keeps the host-side compositor and reads guest buffers
-through Unkernel's shared-memory API.
+**Rendering.** The Node runtime mounts the streaming bundle read-only at
+`/run/virland-moonlight`. The clever-wasm runtime uses tar to copy the
+same programs and libraries into the guest over its private command
+channel for each session. Both services run as `computer-use` with a
+temporary home. Sunshine captures Xwayland
+display `:99` directly, encodes H.264 and sends input via XTest.
+Moonlight Web carries video and controls over its WebSocket transport.
+The host serves the browser assets from the installed bundle and proxies
+only the required data endpoints through a private socket. The Mac path
+composites full RGBA windows for AppKit independently.
 
 ## Rebuild and reuse the guest
 
@@ -492,10 +512,19 @@ virland_build=$(nix build .#virland --no-link --print-out-paths)
 scripts/test-unkernel.sh "$virland_build/bin/virland"
 ```
 
-To test browser port configuration, the viewer connection and window
-streaming without a full guest image, run the following in the checkout.
+To test browser port configuration, viewer connections and access controls
+without a full guest image, run the following in the checkout.
 
 ```sh
 npm ci --prefix guest/unkernel --ignore-scripts
 node --test scripts/test-web-*.mjs
+```
+
+With FFmpeg on PATH, run the integration test against a local guest
+image. It verifies H.264 decoding, keyboard and pointer delivery inside
+XFCE, cleanup and reconnection after hibernation. This uses the default
+clever-wasm runtime. Set `VIRLAND_TEST_RUNTIME=node` to test V8.
+
+```sh
+VIRLAND_TEST_MOONLIGHT=/path/to/computer-use.wasm node --test scripts/test-web-moonlight.mjs
 ```

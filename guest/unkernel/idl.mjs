@@ -13,7 +13,7 @@ const window = { ...instance, windowId: string };
 const settings = {
   idleTimeout: { ...string, pattern: '^(0|[0-9]+[smh])$', description: 'Idle duration, e.g. 10m or 0 to disable' },
   mcpPort: { ...integer, maximum: 65535 },
-  webPort: { ...integer, minimum: 0, maximum: 65535, description: 'Serve the rootless desktop on loopback (0 disables)' },
+  webPort: { ...integer, minimum: 0, maximum: 65535, description: 'Stream XFCE with Sunshine and Moonlight Web on loopback (implies --desktop, 0 disables)' },
   forward: { type: 'array', minItems: 1, items: { ...string, pattern: '^[0-9]+:[0-9]+$' }, description: 'Repeat HOST:GUEST for each port' },
   clearForwards: { ...flag, description: 'Remove extra port forwards' },
   runtime: { type: 'string', enum: ['node', 'clever-wasm'], description: 'Wasm runtime, clever-wasm (default for new instances) or node' },

@@ -7,7 +7,7 @@ if [[ ${1:-} == --help ]]; then
 fi
 preparation=''
 case "${1:-}" in
-    --prepare|--prepare-host|--prepare-minimal) preparation=$1; shift ;;
+    --prepare|--prepare-web|--prepare-host|--prepare-minimal) preparation=$1; shift ;;
 esac
 platform=$(uname -sm)
 if [[ "$platform" != 'Darwin arm64' && "$platform" != 'Linux x86_64' && "$platform" != 'Linux aarch64' ]]; then
@@ -66,6 +66,10 @@ if [[ "$preparation" != --prepare-host && "$preparation" != --prepare-minimal ]]
         desktop=$("$root/scripts/prepare-desktop.sh")
     fi
     ln -sfn "$desktop" "$runtime/node_modules/.virland-desktop.mjs"
+    if [[ "$preparation" == --prepare-web ]]; then
+        bundle=$(python3 "$runtime/moonlight/build.py")
+        ln -sfn "$bundle" "$runtime/node_modules/.virland-moonlight"
+    fi
 fi
 
 umask 077

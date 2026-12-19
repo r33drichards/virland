@@ -14,7 +14,7 @@ import { createHeadless } from 'wland/headless';
 import { guestPath, listenRuntime, portSocket } from './control.mjs';
 import { consumeHibernation, hibernate, readHibernation } from './hibernate.mjs';
 import { openGuestImage } from './image.mjs';
-import { bootImageFile, dataDiskFile, mappings, nodeDefaults, parseOptions } from './options.mjs';
+import { bootImageFile, dataDiskFile, mappings, moonlightPort, nodeDefaults, parseOptions } from './options.mjs';
 
 const [imagePath, statePath, ...arguments_] = process.argv.slice(2);
 const managed = arguments_[0] === '--managed';
@@ -96,7 +96,8 @@ async function forwardPorts(vm, mappings) {
     server.listen(managed ? { path, signal } : { host: '127.0.0.1', port: host, signal });
     await once(server, 'listening');
     server.on('error', error => process.stderr.write(`Port ${host}: ${error.message}\n`));
-    process.stderr.write(`Forwarding 127.0.0.1:${host} to guest 127.0.0.1:${guest}\n`);
+    const source = managed ? path : '127.0.0.1:' + host;
+    process.stderr.write(`Forwarding ${source} to guest 127.0.0.1:${guest}\n`);
   }
 }
 
@@ -220,7 +221,6 @@ function sendPointerPosition(id) {
 }
 
 function setPointer(id, point, automated = true) {
-  if (automated || pointer?.automated) web?.changed();
   if (pointer?.automated && (pointer.id !== id || !automated) && frames.has(pointer.id)) {
     send({ type: 'pointer-hidden', window: pointer.id });
   }
@@ -269,7 +269,6 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
         close: file => void file.close(),
       },
       onEvent(event) {
-        web?.event(display, event);
         if (event.type === 'open') display.connected = true;
         if (event.type === 'close') display.connected = false;
         if (event.type === 'synced') synced.resolve();
@@ -296,7 +295,6 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
       },
       onWindowsChange() {
         windowsChanged = true;
-        web?.changed();
       },
     });
     displays.set(prefix, display);
@@ -384,7 +382,7 @@ async function openDetached(argv) {
 let frameTimer;
 let closeControl;
 let closeDesktopBridge;
-let web, closeWeb;
+let closeMoonlight;
 let media;
 let saving;
 let saved = false;
@@ -414,6 +412,7 @@ try {
   const checkpoint = managed ? await readHibernation(options) : undefined;
   send({ type: 'status', message: checkpoint ? 'Resuming…' : 'Starting NixOS…' });
   const desktopBridge = !minimal && !desktopMode ? await import('./desktop.mjs') : undefined;
+  const moonlight = options.webPort ? await import('./moonlight.mjs') : undefined;
   if (checkpoint && !existsSync(join(stateDirectory, dataDiskFile))) throw new Error('Hibernated guest disk is missing');
   const flags = [];
   if (managed && !minimal) flags.push('virland.managed=1');
@@ -442,6 +441,7 @@ try {
       memoryMiB,
       cpus,
       worker: true,
+      mounts: moonlight?.mounts,
       disks: [{ kind: 'file', path: disk }],
       net: { kind: 'net', backend: { kind: 'direct' } },
     });
@@ -455,27 +455,6 @@ try {
   }
   vm.onOutput(bytes => process.stderr.write(bytes));
 
-  if (options.webPort) {
-    const { createWebStream } = await import('./web-stream.mjs');
-    web = createWebStream({
-      name: basename(stateDirectory), displays, findWindow,
-      launch: app => launchInGuest(app === 'chromium'
-        ? ['chromium', '--new-window', 'about:blank']
-        : ['foot', '--title=NixOS Terminal', '--term=xterm-256color']),
-      // Web coordinates use the window geometry. MCP uses the bounding
-      // rectangle of the toplevel and all of its child surfaces.
-      setPointer(id, win, x, y) {
-        const bounds = compositionBounds(findWindow(id).display.desktop, win);
-        setPointer(id, { x: x + win.x - win.originX - bounds.x, y: y + win.y - win.originY - bounds.y }, false);
-      },
-      getPointer(id) {
-        if (pointer?.id !== id || !pointer.automated) return;
-        const { display, window: win } = findWindow(id);
-        const bounds = compositionBounds(display.desktop, win);
-        return { x: pointer.x + win.originX + bounds.x - win.x, y: pointer.y + win.originY + bounds.y - win.y };
-      },
-    });
-  }
   if (!minimal) await startDisplay('', 1023, !headless, desktopMode);
   if (checkpoint?.state.detached) await startDisplay('h', detachedPort, false);
   if (native) {
@@ -558,9 +537,9 @@ try {
     closeControl = await listenRuntime({
       vm, windows: windowList, setAttached, openDetached, defaultUser: minimal ? 'root' : 'computer-use',
     });
-    if (web) {
-      const { listenWebRuntime } = await import('./web-server.mjs');
-      closeWeb = await listenWebRuntime(web.connect);
+    if (moonlight) {
+      await forwardPorts(vm, [['moonlight', moonlightPort]]);
+      closeMoonlight = await moonlight.listenMoonlight(vm);
     }
     process.on('message', message => {
       if (message.type !== 'hibernate' || saving) return;
@@ -595,7 +574,7 @@ try {
   }
 } finally {
   clearInterval(frameTimer);
-  await closeWeb?.();
+  await closeMoonlight?.();
   closeDesktopBridge?.();
   for (const display of displays.values()) display.desktop.dispose();
   try {

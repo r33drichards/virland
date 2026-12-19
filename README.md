@@ -1,8 +1,8 @@
 # Virland
 
 Virland runs a NixOS computer-use guest on Unkernel's WebAssembly runtime.
-Linux hosts (x86-64 and ARM64) and Apple Silicon Macs can show guest Wayland
-apps in a browser desktop or individual tabs. Macs also support native windows.
+Linux hosts (x86-64 and ARM64) and Apple Silicon Macs can stream the XFCE
+desktop to Moonlight Web. Macs also support native Wayland app windows.
 The full guest includes Chromium, a terminal and an MCP server.
 
 ## Install a binary release
@@ -11,7 +11,7 @@ Download the archive for your host and `SHA256SUMS` from
 [GitHub Releases](https://github.com/r33drichards/virland/releases).
 Each archive built from this revision contains the CLI, MCP and HTTP servers,
 the pinned [Agentgateway fork](https://github.com/r33drichards/agentgateway/tree/7efefddd943d01bc74538cc9abf516e813caf4b9),
-the clever-wasm host, Node.js, dependencies and a minimal Linux guest.
+the clever-wasm host, Node.js, Sunshine, Moonlight Web and a minimal Linux guest.
 Keep the extracted directory together. Neither Nix nor a compiler is needed
 to run a release.
 
@@ -116,23 +116,30 @@ run `virland start work` or call the host `start` tool. After ten idle minutes
 Virland saves RAM to disk and exits the VM process. A small per-instance
 listener stays on loopback to resume the guest on the next direct request.
 
-## Open a browser desktop
+## Stream the desktop in a browser
 
-Add `--web-port 18082` to the full guest's `create` command above, or enable
-the viewer on an existing stopped instance.
+Virland binary releases and the Nix package include
+[Sunshine](https://github.com/SunshineStream/Sunshine) and
+[Moonlight Web](https://github.com/MrCreativ3001/moonlight-web-stream).
+Both services run inside the full guest. No Docker, host screen access
+or separate streaming install is required. From a source checkout,
+the first web-enabled start uses Python 3.9+ and curl to prepare the
+same verified bundle, then reuses it offline.
+
+Enable streaming on a stopped full guest or add `--web-port 18082` at creation.
 
 ```sh
-virland update work --rootless --headless --web-port 18082
+virland update work --desktop --headless --web-port 18082
 virland start work --on-demand
 ```
 
-Visit [the desktop](http://127.0.0.1:18082/desktop) and click **Open in new
-tab** in any window's title bar. Both views share the same running app.
-Closing the tab leaves the app open. The loopback port grants control of
-the guest to anyone who can access it.
+Open [the desktop](http://127.0.0.1:18082/desktop) in Chrome or Edge.
+Virland pairs the client automatically. One tab controls the full XFCE
+session. Closing it leaves guest applications running. Keep this loopback
+port private because anyone who can reach it can control the guest.
 
-See the [Unkernel guide](docs/unkernel.md) for lifecycle commands, desktop
-settings, disk snapshots and recovery.
+See the [Unkernel guide](docs/unkernel.md#moonlight-web-desktop) for
+remote access, requirements, migration and troubleshooting.
 
 ## Manage Virland from MCP or HTTP
 

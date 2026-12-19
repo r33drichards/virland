@@ -5,7 +5,14 @@ name="virland-$(node -p 'process.platform + "-" + process.arch')"
 stage=$(mktemp -d "$PWD/build/unpacked.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 tar -xzf "build/release/$name.tar.gz" -C "$stage"
-diff -r guest/unkernel/public "$stage/$name/lib/virland/public"
+bundle="$stage/$name/lib/virland/node_modules/.virland-moonlight"
+cmp guest/unkernel/moonlight/sources.json "$bundle/licenses/sources.json"
+for file in guest/sunshine guest/web-server guest/lib/ld-linux-aarch64.so.1; do
+    test -x "$bundle/$file"
+done
+for file in static/stream.html static/stream.js static/config.js licenses/sunshine-LICENSE licenses/moonlight-LICENSE; do
+    test -s "$bundle/$file"
+done
 export VIRLAND_CLI="$stage/$name/bin/virland"
 export VIRLAND_STATE_DIR="$stage/state"
 unset VIRLAND_AGENTGATEWAY VIRLAND_CLEVER_WASM VIRLAND_TEST_RUNTIME VIRLAND_LINUX_KWEMU_JIT
@@ -35,6 +42,7 @@ const cli = process.env.VIRLAND_CLI;
 const lib = new URL('../lib/virland/', pathToFileURL(cli));
 await import(new URL('desktop.mjs', lib));
 await import(new URL('web-server.mjs', lib));
+await import(new URL('moonlight.mjs', lib));
 const require = createRequire(new URL('package.json', lib));
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
