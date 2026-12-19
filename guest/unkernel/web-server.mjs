@@ -19,7 +19,7 @@ function startSession() {
   const reader = messages(socket);
   const closed = new Promise(resolve => socket.once('close', resolve));
   const ready = (async () => {
-    const [line] = await once(reader, 'line', { signal: AbortSignal.timeout(90_000) });
+    const [line] = await once(reader, 'line', { signal: AbortSignal.timeout(135_000) });
     const result = JSON.parse(line);
     if (result.type === 'error') throw new Error(result.message);
     if (![result.hostId, result.appId].every(Number.isInteger)) throw new Error('Invalid Moonlight IDs');
@@ -143,13 +143,14 @@ export function createWebServer({ acquire, wake, start = startSession, files = s
           if (session === current && !current.loading && !res.writableFinished && !viewer) dispose();
         });
       }
+      const ids = await current.ready;
+      if (res.destroyed) return;
+      if (session !== current) return res.writeHead(503).end('Stream ended. Reload the page.\n');
+      // Start the idle viewer deadline after boot and pairing have finished.
       if (!viewer) {
         clearTimeout(timeout);
         timeout = setTimeout(dispose, 90_000);
       }
-      const ids = await current.ready;
-      if (res.destroyed) return;
-      if (session !== current) return res.writeHead(503).end('Stream ended. Reload the page.\n');
       const url = streamUrl(ids);
       if (page && req.url !== url) return res.writeHead(302, { location: url }).end();
       // A guest controls its loopback services. Never execute scripts supplied

@@ -18,7 +18,7 @@ const cli = process.env.VIRLAND_CLI || fileURLToPath(new URL('./virland', import
 const run = promisify(execFile);
 
 test('bundled Moonlight Web controls XFCE, streams H.264 and reconnects after hibernation', {
-  skip: !image, timeout: 300_000,
+  skip: !image, timeout: 480_000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'virland-moonlight-'));
   const command = async (verb, ...args) => (await run(cli, [verb, 'desk', ...args], {
@@ -65,7 +65,8 @@ test('bundled Moonlight Web controls XFCE, streams H.264 and reconnects after hi
       width: 1280, height: 800, fps: Number(params.get('fps')), bitrate: Number(params.get('bitrate')),
       hdr: false, local_audio_play_mode: false, supported_codecs: 1, preferred_codecs: 1,
     } }));
-    await t.waitFor(() => assert.ok(frames.length >= 10), { timeout: 30_000 });
+    // Sunshine probes software encoders again when the client connects.
+    await t.waitFor(() => assert.ok(frames.length >= 10, 'received ' + frames.length + ' frames'), { timeout: 90_000 });
     // On cold boot Xwayland can present black frames while XFCE is loading.
     await t.waitFor(() => {
       const pixels = execFileSync('ffmpeg', [

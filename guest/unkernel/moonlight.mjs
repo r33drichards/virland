@@ -52,13 +52,17 @@ async function pair(vm, sunshine, signal) {
   const hostId = host.host_id;
   const response = await api('pair', { host_id: hostId });
   // The pairing request stays open until Sunshine accepts the PIN on stdin.
-  const lines = createInterface({ input: Readable.fromWeb(response.body), signal });
+  const input = Readable.fromWeb(response.body);
+  // Aborting fetch can error the body after readline has removed its
+  // listeners. Keep the error local to this viewer, including during teardown.
+  const lines = createInterface({ input });
+  input.on('error', () => lines.close());
   let paired = false;
   for await (const line of lines) {
     const message = JSON.parse(line);
     if (message.Pin && /^\d{4}$/.test(message.Pin)) {
-      const input = sunshine.stdin.getWriter();
-      try { await input.write(message.Pin + '\n'); } finally { input.releaseLock(); }
+      const writer = sunshine.stdin.getWriter();
+      try { await writer.write(message.Pin + '\n'); } finally { writer.releaseLock(); }
     } else if (message.Paired?.host_id === hostId) {
       paired = true;
       break;
@@ -97,7 +101,7 @@ async function stream(vm, { lines, send, signal }) {
   const children = [];
   const ended = new AbortController();
   const stop = lines.next().finally(() => ended.abort());
-  const ready = AbortSignal.any([signal, ended.signal, AbortSignal.timeout(60_000)]);
+  const ready = AbortSignal.any([signal, ended.signal, AbortSignal.timeout(120_000)]);
   async function start(name, ...args) {
     const child = await vm.spawn(root + '/lib/ld-linux-aarch64.so.1', [
       '--library-path', root + '/lib', root + '/' + name, ...args,
