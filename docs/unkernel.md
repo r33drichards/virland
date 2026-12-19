@@ -4,6 +4,9 @@ Virland runs the same AArch64 guest on x86-64 Linux, ARM64 Linux and Apple
 Silicon macOS. Both hosts can show a rootless Wayland desktop in the browser.
 macOS can also show each Wayland app in a native window.
 
+The default runtime is Node. Managed guests can also use the experimental
+[clever-wasm runtime](clever-wasm.md) with `--runtime clever-wasm`.
+
 ## Install
 
 Run `nix profile add .#virland` or `nix run .#virland -- list --json`.
@@ -144,7 +147,8 @@ Unkernel parks the tasks, makes the disk durable, then commits the encoded
 machine under `instances/NAME/hibernate/`. A failed save lets the guest
 continue. The checkpoint is private but unencrypted and can contain secrets.
 Allow free disk space for guest memory. Keep the original Wasm image, data
-disk and `.img.kwsnap` generation sidecar together and unchanged. A resume
+disk and any `.img.kwsnap` generation sidecar together and unchanged. Resume
+with the same runtime that created the checkpoint. A resume
 checks the memory checksum, root filesystem, kernel, devices, CPU count and
 writable disk. A rejected checkpoint is retained for diagnosis in `guest.log`.
 
@@ -414,9 +418,10 @@ systemd -> Computer Use MCP :8080 <--- vsock <--- 127.0.0.1:18081
 
 **Boot.** `computer-use.wasm` contains the kernel and boot assets from the
 pinned Unkernel SDK and a Zstandard-compressed EROFS filesystem in a custom
-section. Virland passes the executable bytes to the Unkernel worker and
+section. With the Node runtime, Virland passes the executable bytes to the Unkernel worker and
 exposes the filesystem as a read-only block disk through a private loopback
-range reader. The initramfs mounts the `kwroot` volume, and the boot script
+range reader. The clever-wasm helper reads the same disk directly at its
+offset in the image. The initramfs mounts the `kwroot` volume, and the boot script
 sets up networking and enters NixOS stage 2. The default guest has four CPUs
 and 3 GiB of memory. Its DNS forwarder is `10.0.2.3`.
 

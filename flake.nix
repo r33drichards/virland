@@ -33,6 +33,7 @@
           mac = pkgs.stdenv.hostPlatform.isDarwin;
           desktopOperations =
             if mac then guest.packages.aarch64-linux.desktopOperations else systemPackages.desktopOperations;
+          clever-wasm = pkgs.callPackage ./host/clever-wasm { };
           unkernelHost = pkgs.callPackage ./host/unkernel-app.nix { };
           agentgateway = (pkgs.extend inputs.rust-overlay.overlays.default).callPackage
             ./host/agentgateway.nix { src = inputs.agentgateway; };
@@ -45,7 +46,11 @@
           );
         in
         systemPackages
-        // { inherit virland desktopOperations agentgateway; default = virland; }
+        // {
+          inherit virland desktopOperations agentgateway clever-wasm;
+          virlandWithClever = virland.override { cleverHost = clever-wasm; };
+          default = virland;
+        }
         // nixpkgs.lib.optionalAttrs mac { inherit unkernelHost; }
       ) guest.packages;
     in

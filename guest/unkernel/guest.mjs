@@ -259,7 +259,7 @@ async function startDisplay(prefix, port, attachedByDefault, desktopMode = false
       link,
       decorations: 'server',
       shortcuts: false,
-      buffers: {
+      buffers: vm.shm && {
         open: handle => vm.shm.openId(handle.id),
         view(file, offset, length) {
           try { return file.inPlace ? file.views(offset, length) : null; }
@@ -357,7 +357,7 @@ async function prepareDetachedDisplay() {
   const version = await guestExec(relay, ['--version'], 'computer-use');
   const profile = version.stdout.includes('profile:session')
     ? ['--profile', 'session']
-    : ['--buffers', 'kwshm', '--link-on-demand'];
+    : ['--buffers', vm.shm ? 'kwshm' : 'copy', '--link-on-demand'];
   await launchInGuest([relay, '--link', `vsock:2:${detachedPort}`, '--display', detachedDisplay, ...profile]);
   const wait = `for attempt in {1..40}; do (${ready}) && exit 0; sleep 0.1; done; exit 1`;
   const started = await guestExec('/bin/sh', ['-c', wait, 'virland', socket], 'computer-use');
@@ -413,33 +413,44 @@ try {
   }
   const checkpoint = managed ? await readHibernation(options) : undefined;
   send({ type: 'status', message: checkpoint ? 'Resuming…' : 'Starting NixOS…' });
-  media = minimal ? { kernel: await readFile(wasmImage) } : await openGuestImage(wasmImage, checkpoint?.state.root);
   const desktopBridge = !minimal && !desktopMode ? await import('./desktop.mjs') : undefined;
-  const kernel = await loadKernelModule(media.kernel, { smp: cpus > 1, signal });
-  const boot = bundledBoot(kernel);
-  if (!boot.initrd || !boot.datadisk || !boot.cmdline) throw new Error('Wasm image is missing the Unkernel boot bundle');
   if (checkpoint && !existsSync(join(stateDirectory, dataDiskFile))) throw new Error('Hibernated guest disk is missing');
-  const disk = await dataDisk(boot.datadisk);
-  signal.throwIfAborted();
-  const cmdline = [boot.cmdline];
-  if (managed && !minimal) cmdline.push('virland.managed=1');
-  if (desktopMode) cmdline.push('virland.desktop=1');
-  vm = await createKernel({
-    ...(checkpoint ? { restore: checkpoint.restore, transferRestore: true } : {}),
-    cmdline: cmdline.join(' '),
-    kernel,
-    distro: media.distro,
-    signal,
-    shm: true,
-    memoryMiB,
-    cpus,
-    worker: true,
-    disks: [{ kind: 'file', path: disk }],
-    net: { kind: 'net', backend: { kind: 'direct' } },
-  });
+  const flags = [];
+  if (managed && !minimal) flags.push('virland.managed=1');
+  if (desktopMode) flags.push('virland.desktop=1');
+  const native = options.runtime === 'clever-wasm';
+  if (native) {
+    if (!managed) throw new Error('Use virland create to select --runtime clever-wasm');
+    const { createCleverKernel } = await import('./clever.mjs');
+    vm = await createCleverKernel({
+      image: wasmImage, options, append: flags.join(' '), dataDisk, restore: checkpoint?.restore, signal,
+    });
+  } else {
+    media = minimal ? { kernel: await readFile(wasmImage) } : await openGuestImage(wasmImage, checkpoint?.state.root);
+    const kernel = await loadKernelModule(media.kernel, { smp: cpus > 1, signal });
+    const boot = bundledBoot(kernel);
+    if (!boot.initrd || !boot.datadisk || !boot.cmdline) throw new Error('Wasm image is missing the Unkernel boot bundle');
+    const disk = await dataDisk(boot.datadisk);
+    signal.throwIfAborted();
+    vm = await createKernel({
+      ...(checkpoint ? { restore: checkpoint.restore, transferRestore: true } : {}),
+      cmdline: [boot.cmdline, ...flags].join(' '),
+      kernel,
+      distro: media.distro,
+      signal,
+      shm: true,
+      memoryMiB,
+      cpus,
+      worker: true,
+      disks: [{ kind: 'file', path: disk }],
+      net: { kind: 'net', backend: { kind: 'direct' } },
+    });
+  }
   if (checkpoint) {
     checkpoint.restore = undefined;
-    await consumeHibernation();
+    // createKernel starts the SDK guest immediately. The native guest is
+    // still parked and can retain its checkpoint until the displays exist.
+    if (!native) await consumeHibernation();
     for (const [id, visible] of checkpoint.state.windows) overrides.set(id, visible);
   }
   vm.onOutput(bytes => process.stderr.write(bytes));
@@ -467,6 +478,11 @@ try {
   }
   if (!minimal) await startDisplay('', 1023, !headless, desktopMode);
   if (checkpoint?.state.detached) await startDisplay('h', detachedPort, false);
+  if (native) {
+    signal.throwIfAborted();
+    if (checkpoint) await consumeHibernation();
+    vm.start();
+  }
   if (checkpoint?.state.sessions) await restoreSessions(checkpoint.state.sessions);
   if (desktopBridge) {
     closeDesktopBridge = desktopBridge.startDesktopBridge(vm.vsock, {
@@ -549,7 +565,8 @@ try {
     process.on('message', message => {
       if (message.type !== 'hibernate' || saving) return;
       saving = hibernate(vm, () => ({
-        cpus, memoryMiB, desktop: desktopMode, minimal, root: media.root, ...displayState(message.automatic),
+        cpus, memoryMiB, desktop: desktopMode, minimal, runtime: options.runtime,
+        root: media?.root, ...displayState(message.automatic),
       })).then(() => {
         saved = true;
         for (const id of frames.keys()) send({ type: 'window-detached', window: id });

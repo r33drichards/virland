@@ -8,6 +8,8 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const wasmHeader = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+const dataName = Buffer.from('unkernel.datadisk');
+const dataHeader = Buffer.concat([encodeSize(dataName.length), dataName]);
 const rootName = Buffer.from('virland.rootfs.v1');
 const rootHeader = Buffer.concat([encodeSize(rootName.length), rootName]);
 const sectionSizeBytes = 5;
@@ -45,7 +47,7 @@ async function read(file, length, position) {
   return buffer;
 }
 
-async function locateRoot(file) {
+async function* sections(file) {
   const { size: fileSize } = await file.stat();
   if (fileSize < wasmHeader.length || !(await read(file, wasmHeader.length, 0)).equals(wasmHeader)) {
     throw new Error('Expected a Virland Wasm guest image');
@@ -56,19 +58,35 @@ async function locateRoot(file) {
     const start = section + length;
     const next = start + size;
     if (next > fileSize) throw new Error('Truncated WebAssembly section');
-    if (header[0] === 0 && size >= rootHeader.length &&
-        (await read(file, rootHeader.length, start)).equals(rootHeader)) {
-      const offset = start + rootHeader.length;
-      const bytes = next - offset;
-      if (next !== fileSize || bytes < 2048 || bytes % 512 ||
-          !(await read(file, erofsMagic.length, offset + 1024)).equals(erofsMagic)) {
-        throw new Error('Invalid EROFS root filesystem in Wasm guest image');
-      }
-      return { kernelSize: section, offset, bytes };
-    }
+    if (header[0] === 0) yield { section, start, size, next, fileSize };
     section = next;
   }
+}
+
+async function locateRoot(file) {
+  for await (const { section, start, size, next, fileSize } of sections(file)) {
+    if (size < rootHeader.length || !(await read(file, rootHeader.length, start)).equals(rootHeader)) continue;
+    const offset = start + rootHeader.length;
+    const bytes = next - offset;
+    if (next !== fileSize || bytes < 2048 || bytes % 512 ||
+        !(await read(file, erofsMagic.length, offset + 1024)).equals(erofsMagic)) {
+      throw new Error('Invalid EROFS root filesystem in Wasm guest image');
+    }
+    return { kernelSize: section, offset, bytes };
+  }
   throw new Error('Wasm guest image is missing its Virland root filesystem');
+}
+
+// Native hosts map the kernel prefix and read the EROFS suffix directly.
+// Read just the sparse data disk template without compiling a second time in V8.
+export async function nativeImage(file, minimal) {
+  const layout = minimal ? { kernelSize: (await file.stat()).size, offset: 0 } : await locateRoot(file);
+  for await (const { start, size } of sections(file)) {
+    if (size > dataHeader.length && (await read(file, dataHeader.length, start)).equals(dataHeader)) {
+      return { ...layout, datadisk: await read(file, size - dataHeader.length, start + dataHeader.length) };
+    }
+  }
+  throw new Error('Wasm image is missing the Unkernel data disk');
 }
 
 export async function checkGuestImage(path) {

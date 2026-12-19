@@ -143,7 +143,9 @@ in
     system:
     (linuxPackages.${system} or { })
     // {
-      unkernelImage = unkernelImage system;
+      # Stage the Linux tree on a case-sensitive filesystem. Darwin's Nix
+      # volume can merge distinct paths when restoring their original case.
+      unkernelImage = unkernelImage (if system == "aarch64-darwin" then "aarch64-linux" else system);
     }
   );
   nixosModules.computer-use = import ./module.nix { packages = linuxPackages; };

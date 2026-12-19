@@ -347,7 +347,7 @@ async function restoreSnapshot(name, label, input, guestArgs) {
 
 function cliOptions(options) {
   return [
-    '--managed', '--mcp-port', String(options.mcpPort),
+    '--managed', '--mcp-port', String(options.mcpPort), '--runtime', options.runtime,
     ...(options.webPort ? ['--web-port', String(options.webPort)] : []),
     '--cpus', String(options.cpus), '--memory-mib', String(options.memoryMiB),
     ...(options.minimal ? ['--minimal'] : []),
@@ -390,6 +390,10 @@ async function start(name, onDemand) {
     if (current) return config;
     for (const port of hostPorts(config)) {
       if (!await portAvailable(port)) throw new Error(`Host port ${port} is already in use`);
+    }
+    if (config.runtime === 'clever-wasm') {
+      const { checkCleverHost } = await import('./clever.mjs');
+      await checkCleverHost();
     }
     const restoring = hasCheckpoint(name);
     let image = restoring

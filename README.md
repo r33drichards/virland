@@ -59,6 +59,25 @@ The bundled BusyBox guest runs commands as root, persists files under
 `node --test scripts/test-hibernate.mjs` to exercise hibernation, HTTP and TCP
 wake-up with temporary guest services.
 
+### Try clever-wasm
+
+Node remains the default. For an experimental native Unkernel host, build
+the helper once and opt in per instance. The first boot compiles the kernel.
+Subsequent boots can reuse that code across instances.
+
+```sh
+mkdir -p build
+nix build .#clever-wasm -o build/clever-wasm
+scripts/virland create fast --runtime clever-wasm --minimal --cpus 2 --memory-mib 512
+scripts/virland start fast --on-demand
+scripts/virland exec fast -- uname -a
+scripts/virland stop fast
+```
+
+For the CLI and helper together, use `nix build .#virlandWithClever`.
+See [runtime comparisons and limitations](docs/clever-wasm.md) for the
+desktop guest, switching runtimes and reproducing the measurements.
+
 ## Run Computer Use
 
 Install with `nix profile add .#virland` or use `scripts/virland` directly.
