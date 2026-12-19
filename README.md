@@ -75,6 +75,8 @@ scripts/virland stop fast
 ```
 
 For the CLI and helper together, use `nix build .#virlandWithClever`.
+On Linux, set `VIRLAND_LINUX_KWEMU_JIT=1` when starting the instance to
+try [native compilation of guest applications](docs/clever-wasm.md#guest-applications-on-linux).
 See [runtime comparisons and limitations](docs/clever-wasm.md) for the
 desktop guest, switching runtimes and reproducing the measurements.
 

@@ -61,7 +61,7 @@ test('runtime selection is opt-in and round trips through the shared IDL', () =>
   assert.equal(parseOptions(['--memory-mib', '4096']).memoryMiB, 4096);
 });
 
-async function setup(t, vars = {}) {
+async function setup(t, vars = {}, cpus = 1) {
   const root = await mkdtemp(join(tmpdir(), 'virland-cw-'));
   const env = { ...process.env, VIRLAND_STATE_DIR: root, ...vars };
   const instances = [];
@@ -72,7 +72,7 @@ async function setup(t, vars = {}) {
   async function create(name) {
     const command = async (verb, ...args) =>
       (await run(cli, [verb, name, ...args], { env, timeout: 90_000 })).stdout.trim();
-    await command('create', '--minimal', '--runtime', 'clever-wasm', '--cpus', '1', '--memory-mib', '256');
+    await command('create', '--minimal', '--runtime', 'clever-wasm', '--cpus', String(cpus), '--memory-mib', '256');
     instances.push(command);
     const inspect = async () => JSON.parse(await command('inspect'));
     return { command, inspect, directory: (await inspect()).directory };
@@ -92,6 +92,63 @@ const nativeTest = {
   skip: process.env.VIRLAND_TEST_RUNTIME !== 'clever-wasm' && 'set VIRLAND_TEST_RUNTIME=clever-wasm',
   timeout: 120_000,
 };
+
+const linuxTest = {
+  ...nativeTest,
+  skip: nativeTest.skip || process.platform !== 'linux',
+};
+
+async function checkGuestJit(t, cpus) {
+  const { command, directory, env } = await setup(t, {
+    VIRLAND_LINUX_KWEMU_JIT: '1',
+    ...(cpus > 1 ? { CW_UNK_COPY_CODE: '1' } : {}),
+  }, cpus);
+  const log = () => readFile(join(directory, 'guest.log'), 'utf8');
+  await command('start');
+  if ((await log()).includes('kwemu interpreter (JIT unavailable)')) {
+    return t.skip('Linux host lacks JIT support');
+  }
+  const boot = () => command('exec', '--', 'cat', '/proc/sys/kernel/random/boot_id');
+  const id = await boot();
+  for (const enabled of ['1', '0', '1']) {
+    if (enabled !== env.VIRLAND_LINUX_KWEMU_JIT) {
+      // Restart just the on-demand listener so it sees the changed flag.
+      await command('stop');
+      env.VIRLAND_LINUX_KWEMU_JIT = enabled;
+      await command('start');
+    }
+    assert.equal(await boot(), id);
+    assert.equal(await command('exec', '--', 'awk',
+      'BEGIN { for (i=1; i<=10000; i++) n=(n+i)%1000003; print n }'), '4850');
+    await command('hibernate');
+  }
+  const output = await log();
+  assert.deepEqual([...output.matchAll(/clever-wasm: (cold|warm) cache/g)].map(m => m[1]),
+    ['cold', 'cold', 'warm']);
+  assert.equal(output.match(/clever-wasm: kwemu JIT/g)?.length, 2);
+  assert.equal(output.match(/clever-wasm: kwemu interpreter\n/g)?.length, 1);
+  assert.equal(output.match(/clever-wasm: kwemu [1-9]\d* compiled, 0 failed/g)?.length, 2);
+}
+
+test('Linux kwemu rebuilds guest code on resume and separates the two kernel caches',
+  linuxTest, t => checkGuestJit(t, 1));
+test('Linux kwemu also handles the SMP kernel and a private copy of its code',
+  linuxTest, t => checkGuestJit(t, 2));
+
+test('Linux kwemu keeps working when the JIT is disabled or unavailable', linuxTest, async t => {
+  for (const enabled of ['0', '1']) {
+    const { command, directory } = await setup(t, {
+      VIRLAND_LINUX_KWEMU_JIT: enabled, CW_UNK_COPY_CODE: '1',
+      ...(enabled === '1' ? { CW_KWEMU_JIT_CAPS: '0' } : {}),
+    });
+    await command('start');
+    assert.equal(await command('exec', '--', 'uname', '-m'), 'aarch64');
+    const log = await readFile(join(directory, 'guest.log'), 'utf8');
+    const reason = enabled === '1' ? ' (JIT unavailable)' : '';
+    assert.ok(log.includes(`clever-wasm: kwemu interpreter${reason}\n`));
+    await command('stop');
+  }
+});
 
 test('simultaneous first boots compile once and have separate disks', nativeTest, async t => {
   const first = await setup(t);

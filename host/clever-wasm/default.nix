@@ -81,10 +81,13 @@ clangStdenv.mkDerivation (
   build
   // {
     pname = "virland-clever-wasm";
-    patches = [ ./unkernel.patch ];
+    patches = [ ./unkernel.patch ] ++ lib.optional isLinux ./linux-kwemu.patch;
     postPatch = ''
       mv jit/unkernel_host.c jit/unkernel_driver.c
       cp ${./runner.c} jit/unkernel_host.c
+    ''
+    + lib.optionalString (system == "x86_64-linux") ''
+      cp ${./kwemu-x86_64.c} jit/kwemu-x86_64.c
     '';
     buildPhase = ''
       cp -pr ${jit} out
@@ -104,5 +107,16 @@ clangStdenv.mkDerivation (
       ];
       platforms = builtins.attrNames releases;
     };
+  }
+  // lib.optionalAttrs (system == "x86_64-linux") {
+    doCheck = true;
+    checkPhase = ''
+      g=out/jit_x86_64
+      "$CC" -std=c11 -O2 $CPU_FLAGS -I"$g" -Ijit -Wall -Wextra -Werror \
+        ${./test-kwemu-x86_64.c} \
+        "$g"/{cw_interp,cw_jit_x86_64,jit_host_x86_64,jit_cache_x86_64,fiber_x86_64,unkernel_smp,unkernel_net}.o \
+        -lm -pthread -Wl,-z,noexecstack -o out/test-kwemu
+      out/test-kwemu
+    '';
   }
 )
